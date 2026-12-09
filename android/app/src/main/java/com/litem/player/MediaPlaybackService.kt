@@ -285,8 +285,8 @@ class MediaPlaybackService : Service() {
             )
             setVolume(currentVolume, currentVolume)
             setOnPreparedListener { readyPlayer ->
-                isPrepared = true
-                isPlaying = true
+                this@MediaPlaybackService.isPrepared = true
+                this@MediaPlaybackService.isPlaying = true
                 readyPlayer.start()
                 val durMs = if (readyPlayer.duration > 0) readyPlayer.duration.toLong() else -1L
                 updateSessionMetadata(durMs)
@@ -296,15 +296,15 @@ class MediaPlaybackService : Service() {
                 handler.post(progressRunnable)
             }
             setOnCompletionListener {
-                isPlaying = false
+                this@MediaPlaybackService.isPlaying = false
                 handler.removeCallbacks(progressRunnable)
                 updateSessionPlaybackState(false, 0L)
                 listener?.onPlayStateChanged(false)
                 listener?.onTrackEnded()
             }
             setOnErrorListener { _, _, _ ->
-                isPrepared = false
-                isPlaying = false
+                this@MediaPlaybackService.isPrepared = false
+                this@MediaPlaybackService.isPlaying = false
                 handler.removeCallbacks(progressRunnable)
                 releaseLocks()
                 listener?.onPlayStateChanged(false)
