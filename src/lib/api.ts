@@ -14,14 +14,17 @@ export interface LiteMAndroidBridge {
     album: string,
     playing: boolean,
     positionSec: number,
-    durationSec: number
+    durationSec: number,
+    artworkUrl: string,
+    accentColorHex: string
   ) => void;
   playTrack?: (
     url: string,
     title: string,
     artist: string,
     album: string,
-    artworkUrl: string
+    artworkUrl: string,
+    accentColorHex: string
   ) => void;
   pause?: () => void;
   resume?: () => void;
@@ -144,10 +147,22 @@ export function apiUrl(path: string): string {
 
 export async function safeFetchJson<T = unknown>(
   url: string,
-  options?: RequestInit
+  options?: RequestInit & { timeoutMs?: number }
 ): Promise<{ ok: boolean; data: T | null; status: number }> {
+  const { timeoutMs, ...fetchOpts } = options ?? {};
+  const controller = typeof timeoutMs === 'number' && timeoutMs > 0 ? new AbortController() : null;
+  const timer =
+    controller && timeoutMs
+      ? globalThis.setTimeout(() => {
+          controller.abort();
+        }, timeoutMs)
+      : null;
+
   try {
-    const res = await fetch(url, options);
+    const res = await fetch(url, {
+      ...fetchOpts,
+      ...(controller ? { signal: fetchOpts.signal ?? controller.signal } : {}),
+    });
     const contentType = res.headers.get('content-type') || '';
     if (!res.ok || !contentType.toLowerCase().includes('application/json')) {
       return { ok: false, data: null, status: res.status };
@@ -156,5 +171,9 @@ export async function safeFetchJson<T = unknown>(
     return { ok: true, data, status: res.status };
   } catch {
     return { ok: false, data: null, status: 0 };
+  } finally {
+    if (timer !== null) {
+      globalThis.clearTimeout(timer);
+    }
   }
 }

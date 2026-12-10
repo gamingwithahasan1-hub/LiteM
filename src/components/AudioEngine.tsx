@@ -1,5 +1,6 @@
 import { useEffect, useImperativeHandle, useRef, forwardRef } from 'react';
 import { apiUrl, getAndroidBridge, getSavedServerUrl, isTauri, safeFetchJson } from '../lib/api';
+import { getInstantSongColorHex, resolveCoverPalette, rgbToHex } from '../lib/coverColor';
 import type { AudioQuality, MusicTrack } from '../types/music';
 
 export type FrequencyReadResult = 'live' | 'embed' | 'paused';
@@ -86,6 +87,7 @@ declare global {
         PLAYING: number;
         PAUSED: number;
         BUFFERING: number;
+        CUED?: number;
       };
     };
     onYouTubeIframeAPIReady?: () => void;
@@ -145,6 +147,7 @@ export const AudioEngine = forwardRef<AudioEngineHandle, AudioEngineProps>(
     const lastExternalSyncTsRef = useRef(0);
     const userPausedRef = useRef(false);
     const autoResumeCountRef = useRef(0);
+    const trackColorHexRef = useRef<string>('#6366f1');
 
     const audioCtxRef = useRef<AudioContext | null>(null);
     const analyserRef = useRef<AnalyserNode | null>(null);
@@ -190,7 +193,9 @@ export const AudioEngine = forwardRef<AudioEngineHandle, AudioEngineProps>(
         active.album || 'LiteM',
         playing,
         Math.max(0, posSec),
-        Math.max(0, durSec || active.durationSec || 0)
+        Math.max(0, durSec || active.durationSec || 0),
+        active.thumbnail || '',
+        trackColorHexRef.current || '#6366f1'
       );
     };
 
@@ -535,7 +540,28 @@ export const AudioEngine = forwardRef<AudioEngineHandle, AudioEngineProps>(
 
       let cancelled = false;
       latestTrackIdRef.current = track.videoId;
+      trackColorHexRef.current = getInstantSongColorHex(track.thumbnail, track.videoId);
       callbacksRef.current.onStatusMessage(null);
+
+      void resolveCoverPalette(track.thumbnail, track.videoId).then((palette) => {
+        if (cancelled || latestTrackIdRef.current !== track.videoId) return;
+        const resolvedHex = rgbToHex(palette.primary);
+        if (resolvedHex !== trackColorHexRef.current) {
+          trackColorHexRef.current = resolvedHex;
+          if (modeRef.current === 'embed') {
+            const cur = ytPlayerRef.current?.getCurrentTime?.() || 0;
+            const dur = ytPlayerRef.current?.getDuration?.() || track.durationSec || 0;
+            syncAndroidExternal(isPlayingRef.current, cur, dur, true);
+          } else if (modeRef.current === 'audio' && audioRef.current) {
+            syncAndroidExternal(
+              !audioRef.current.paused,
+              audioRef.current.currentTime || 0,
+              audioRef.current.duration || track.durationSec || 0,
+              true
+            );
+          }
+        }
+      });
 
       async function loadStream() {
         if (!track) return;
@@ -546,7 +572,8 @@ export const AudioEngine = forwardRef<AudioEngineHandle, AudioEngineProps>(
           const { ok, data } = await safeFetchJson<{ mode: 'audio' | 'embed'; audioUrl?: string }>(
             apiUrl(
               `/api/music/stream/${encodeURIComponent(track.videoId)}?quality=${quality === 'eco' ? 'eco' : 'best'}`
-            )
+            ),
+            { timeoutMs: 2500 }
           );
           if (ok && data && (data.mode === 'audio' || data.mode === 'embed')) {
             streamInfo = data;
@@ -575,7 +602,8 @@ export const AudioEngine = forwardRef<AudioEngineHandle, AudioEngineProps>(
             track.title,
             track.artist,
             track.album || 'LiteM',
-            track.thumbnail || ''
+            track.thumbnail || '',
+            trackColorHexRef.current || '#6366f1'
           );
           return;
         }
@@ -657,13 +685,36 @@ export const AudioEngine = forwardRef<AudioEngineHandle, AudioEngineProps>(
           events: {
             onReady: (event) => {
               event.target.setVolume(volumeRef.current);
-              event.target.playVideo();
+              const latest = latestTrackRef.current;
+              if (latest && latest.videoId !== track.videoId) {
+                event.target.loadVideoById({
+                  videoId: latest.videoId,
+                  startSeconds: 0,
+                  suggestedQuality,
+                });
+                return;
+              }
+              if (!userPausedRef.current) {
+                event.target.playVideo();
+              }
             },
             onStateChange: (event) => {
               const states = window.YT?.PlayerState;
               if (!states) return;
               const activeTrack = latestTrackRef.current;
               const prog = embedProgressRef.current;
+              const cuedState = states.CUED ?? 5;
+
+              if (event.data === cuedState) {
+                if (!userPausedRef.current && isPlayingRef.current) {
+                  try {
+                    event.target.playVideo();
+                  } catch {
+                    // Ignore
+                  }
+                }
+                return;
+              }
 
               if (event.data === states.PLAYING) {
                 autoResumeCountRef.current = 0;

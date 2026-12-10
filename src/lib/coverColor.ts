@@ -197,6 +197,18 @@ function buildDeterministicSongPalette(thumbnailUrl?: string, videoId?: string):
   };
 }
 
+export function rgbToHex(rgb: RgbTriple): string {
+  const toHex = (n: number) => clamp(Math.round(n), 0, 255).toString(16).padStart(2, '0');
+  return `#${toHex(rgb[0])}${toHex(rgb[1])}${toHex(rgb[2])}`;
+}
+
+export function getInstantSongColorHex(thumbnailUrl?: string, videoId?: string): string {
+  const cached = paletteCache.get(`${videoId || ''}|${thumbnailUrl || ''}`);
+  if (cached) return rgbToHex(cached.primary);
+  if (!videoId && !thumbnailUrl) return rgbToHex(DEFAULT_FALLBACK_PALETTE.primary);
+  return rgbToHex(buildDeterministicSongPalette(thumbnailUrl, videoId).primary);
+}
+
 function buildSampleCandidates(thumbnailUrl?: string, videoId?: string): string[] {
   const urls: string[] = [];
   if (thumbnailUrl && thumbnailUrl.startsWith('/')) {

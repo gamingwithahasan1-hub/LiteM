@@ -38,14 +38,6 @@ class MainActivity : Activity(), MediaPlaybackService.PlaybackListener {
                 super.onWindowVisibilityChanged(visibility)
             }
         }
-
-        override fun onVisibilityChanged(changedView: View, visibility: Int) {
-            if (keepAliveInBackground && visibility != View.VISIBLE) {
-                super.onVisibilityChanged(changedView, View.VISIBLE)
-            } else {
-                super.onVisibilityChanged(changedView, visibility)
-            }
-        }
     }
 
     private lateinit var webView: LiteMWebView
@@ -286,9 +278,11 @@ class MainActivity : Activity(), MediaPlaybackService.PlaybackListener {
             this.action = action
             extras()
         }
-        val needsForeground = action == MediaPlaybackService.ACTION_PLAY_URL ||
-            (action == MediaPlaybackService.ACTION_SYNC_EXTERNAL &&
-                intent.getBooleanExtra(MediaPlaybackService.EXTRA_PLAYING, false))
+        val needsForeground = !MediaPlaybackService.isServiceForeground && (
+            action == MediaPlaybackService.ACTION_PLAY_URL ||
+                (action == MediaPlaybackService.ACTION_SYNC_EXTERNAL &&
+                    intent.getBooleanExtra(MediaPlaybackService.EXTRA_PLAYING, false))
+            )
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && needsForeground) {
                 startForegroundService(intent)
@@ -409,7 +403,9 @@ class MainActivity : Activity(), MediaPlaybackService.PlaybackListener {
             album: String,
             playing: Boolean,
             positionSec: Double,
-            durationSec: Double
+            durationSec: Double,
+            artworkUrl: String,
+            accentColorHex: String
         ) {
             runOnUiThread {
                 if (::webView.isInitialized) {
@@ -423,11 +419,20 @@ class MainActivity : Activity(), MediaPlaybackService.PlaybackListener {
                 putExtra(MediaPlaybackService.EXTRA_PLAYING, playing)
                 putExtra(MediaPlaybackService.EXTRA_POSITION_SEC, positionSec)
                 putExtra(MediaPlaybackService.EXTRA_DURATION_SEC, durationSec)
+                putExtra(MediaPlaybackService.EXTRA_ARTWORK_URL, artworkUrl)
+                putExtra(MediaPlaybackService.EXTRA_ACCENT_COLOR, accentColorHex)
             }
         }
 
         @JavascriptInterface
-        fun playTrack(url: String, title: String, artist: String, album: String, artworkUrl: String) {
+        fun playTrack(
+            url: String,
+            title: String,
+            artist: String,
+            album: String,
+            artworkUrl: String,
+            accentColorHex: String
+        ) {
             runOnUiThread {
                 if (::webView.isInitialized) {
                     webView.keepAliveInBackground = false
@@ -438,6 +443,8 @@ class MainActivity : Activity(), MediaPlaybackService.PlaybackListener {
                 putExtra(MediaPlaybackService.EXTRA_TITLE, title)
                 putExtra(MediaPlaybackService.EXTRA_ARTIST, artist)
                 putExtra(MediaPlaybackService.EXTRA_ALBUM, album)
+                putExtra(MediaPlaybackService.EXTRA_ARTWORK_URL, artworkUrl)
+                putExtra(MediaPlaybackService.EXTRA_ACCENT_COLOR, accentColorHex)
             }
         }
 
