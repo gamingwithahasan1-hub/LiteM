@@ -194,14 +194,20 @@ export default function App() {
   const [sleepVisualizerMode, setSleepVisualizerMode] = useState<VisualizerPreset>(() => {
     try {
       const saved = window.localStorage.getItem('litem_sleep_visualizer');
-      if (saved === 'silk' || saved === 'orb' || saved === 'strings' || saved === 'off') {
+      if (
+        saved === 'auto' ||
+        saved === 'silk' ||
+        saved === 'orb' ||
+        saved === 'strings' ||
+        saved === 'off'
+      ) {
         return saved;
       }
       if (saved === 'bars' || saved === 'halo') return 'silk';
     } catch {
       // Ignore storage read errors
     }
-    return 'off';
+    return 'auto';
   });
   const [sleepVisualizerTheme, setSleepVisualizerTheme] = useState<VisualizerTheme>(() => {
     try {
@@ -1716,15 +1722,24 @@ export default function App() {
                   </button>
                 </div>
 
-                {/* Primary Auth Action + Mobile Sleep + PWA Install */}
-                <div className="flex items-center gap-2 shrink-0">
+                {/* Primary Auth Action + Mobile Mini / Sleep + PWA Install */}
+                <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
                   <PWAInstallButton compact />
+                  <button
+                    type="button"
+                    onClick={() => setMiniMode(true)}
+                    title="Mini Player Mode"
+                    aria-label="Open Mini Player"
+                    className="md:hidden min-h-[40px] min-w-[40px] flex items-center justify-center rounded-full text-neutral-500 hover:text-neutral-900 dark:hover:text-white hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
+                  >
+                    <Minimize2 className="w-4 h-4" />
+                  </button>
                   <button
                     type="button"
                     onClick={() => void enterSleepMode()}
                     title="Ultra-lite black Sleep Mode"
                     aria-label="Enter Sleep Mode"
-                    className="md:hidden p-2 rounded-full text-neutral-500 hover:text-neutral-900 dark:hover:text-white hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
+                    className="md:hidden min-h-[40px] min-w-[40px] flex items-center justify-center rounded-full text-neutral-500 hover:text-neutral-900 dark:hover:text-white hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
                   >
                     <MoonStar className="w-4 h-4" />
                   </button>
@@ -2827,28 +2842,47 @@ export default function App() {
       </nav>
 
       {/* Persistent Spotify / YouTube Music Player Bar */}
-      <footer className="h-[78px] shrink-0 border-t border-black/[0.07] dark:border-white/[0.07] bg-white dark:bg-black px-4 flex items-center justify-between gap-4">
-        {/* Track Info */}
-        <div className="flex items-center gap-3 w-52 sm:w-64 lg:w-72 min-w-0">
+      <footer className="relative h-[74px] md:h-[78px] shrink-0 border-t border-black/[0.07] dark:border-white/[0.07] bg-white dark:bg-black px-3 md:px-4 flex items-center justify-between gap-2 md:gap-4">
+        {/* Mobile playback progress hairline */}
+        <div
+          aria-hidden="true"
+          className="md:hidden absolute top-0 left-0 right-0 h-[2px] bg-black/[0.05] dark:bg-white/[0.06] pointer-events-none"
+        >
+          <div
+            className="h-full bg-rose-600 transition-[width] duration-300"
+            style={{ width: `${currentTrack ? progressPct : 0}%` }}
+          />
+        </div>
+
+        {/* Track Info (tap artwork/title to expand Mini Player) */}
+        <div className="flex items-center gap-2 md:gap-3 flex-1 min-w-0 md:flex-none md:w-64 lg:w-72">
           {currentTrack ? (
             <>
-              <Artwork
-                src={currentTrack.thumbnail}
-                alt={currentTrack.title}
-                seed={currentTrack.videoId}
-                className="w-[52px] h-[52px] rounded-lg border border-black/[0.08] dark:border-white/[0.08]"
-              />
-              <div className="min-w-0 flex-1">
-                <p className="text-sm font-semibold truncate">{currentTrack.title}</p>
-                <p className="text-xs text-neutral-500 dark:text-neutral-400 truncate">
-                  {playerNotice || currentTrack.artist}
-                </p>
-              </div>
+              <button
+                type="button"
+                onClick={() => setMiniMode(true)}
+                title="Open Mini Player"
+                aria-label={`Open Mini Player for ${currentTrack.title}`}
+                className="flex items-center gap-2.5 md:gap-3 flex-1 min-w-0 text-left rounded-lg hover:bg-black/[0.03] dark:hover:bg-white/[0.04] py-1 pr-1 transition-colors"
+              >
+                <Artwork
+                  src={currentTrack.thumbnail}
+                  alt={currentTrack.title}
+                  seed={currentTrack.videoId}
+                  className="w-11 h-11 md:w-[52px] md:h-[52px] rounded-lg border border-black/[0.08] dark:border-white/[0.08] shrink-0"
+                />
+                <div className="min-w-0 flex-1">
+                  <p className="text-sm font-semibold truncate">{currentTrack.title}</p>
+                  <p className="text-xs text-neutral-500 dark:text-neutral-400 truncate">
+                    {playerNotice || currentTrack.artist}
+                  </p>
+                </div>
+              </button>
               <button
                 type="button"
                 onClick={() => void handleToggleLike(currentTrack)}
                 aria-label={currentLiked ? 'Unlike current track' : 'Like current track'}
-                className={`p-2 rounded-lg shrink-0 transition-colors ${
+                className={`min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg shrink-0 transition-colors ${
                   currentLiked ? 'text-rose-500' : 'text-neutral-400 hover:text-rose-500'
                 }`}
               >
@@ -2856,25 +2890,34 @@ export default function App() {
               </button>
             </>
           ) : (
-            <div className="flex items-center gap-3 min-w-0">
-              <div className="w-[52px] h-[52px] rounded-lg border border-black/[0.07] dark:border-white/[0.07] bg-neutral-100 dark:bg-[#18181B] flex items-center justify-center text-neutral-400 shrink-0">
+            <button
+              type="button"
+              onClick={() => setMiniMode(true)}
+              title="Open Mini Player"
+              aria-label="Open Mini Player"
+              className="flex items-center gap-2.5 md:gap-3 min-w-0 text-left rounded-lg hover:bg-black/[0.03] dark:hover:bg-white/[0.04] py-1 pr-2 transition-colors"
+            >
+              <div className="w-11 h-11 md:w-[52px] md:h-[52px] rounded-lg border border-black/[0.07] dark:border-white/[0.07] bg-neutral-100 dark:bg-[#18181B] flex items-center justify-center text-neutral-400 shrink-0">
                 <Disc3 className="w-5 h-5" />
               </div>
-              <div className="text-xs text-neutral-500 dark:text-neutral-400 truncate">
-                {playerNotice || 'Select a track to play'}
+              <div className="min-w-0">
+                <p className="text-xs font-medium text-neutral-700 dark:text-neutral-200 truncate">
+                  {playerNotice || 'Select a track to play'}
+                </p>
+                <p className="md:hidden text-[11px] text-neutral-400 truncate">Tap for Mini Player</p>
               </div>
-            </div>
+            </button>
           )}
         </div>
 
         {/* Transport & Seek */}
-        <div className="flex-1 max-w-xl flex flex-col items-center gap-1.5">
-          <div className="flex items-center gap-1.5 sm:gap-2.5">
+        <div className="shrink-0 md:flex-1 md:max-w-xl flex flex-col items-center gap-1.5">
+          <div className="flex items-center gap-1 sm:gap-2.5">
             <button
               type="button"
               onClick={() => setShuffle((s) => !s)}
               aria-label="Toggle shuffle"
-              className={`hidden sm:inline-flex p-1.5 rounded-md transition-colors ${
+              className={`hidden md:inline-flex p-1.5 rounded-md transition-colors ${
                 shuffle
                   ? 'text-rose-500 bg-rose-500/10'
                   : 'text-neutral-400 hover:text-neutral-900 dark:hover:text-white'
@@ -2888,7 +2931,7 @@ export default function App() {
               onClick={() => engineRef.current?.seekTo(Math.max(0, currentTime - 10))}
               title="Rewind 10s"
               aria-label="Rewind 10 seconds"
-              className="hidden sm:inline-flex p-1.5 rounded-md text-neutral-500 hover:text-neutral-900 dark:hover:text-white disabled:opacity-40"
+              className="hidden md:inline-flex p-1.5 rounded-md text-neutral-500 hover:text-neutral-900 dark:hover:text-white disabled:opacity-40"
             >
               <Rewind className="w-4 h-4" />
             </button>
@@ -2897,7 +2940,7 @@ export default function App() {
               disabled={!currentTrack}
               onClick={playPrev}
               aria-label="Previous track"
-              className="p-1.5 rounded-md text-neutral-600 dark:text-neutral-300 hover:text-neutral-900 dark:hover:text-white disabled:opacity-40"
+              className="min-h-[40px] min-w-[36px] md:min-h-0 md:min-w-0 flex items-center justify-center p-1.5 rounded-md text-neutral-600 dark:text-neutral-300 hover:text-neutral-900 dark:hover:text-white disabled:opacity-40"
             >
               <SkipBack className="w-4 h-4 fill-current" />
             </button>
@@ -2909,7 +2952,7 @@ export default function App() {
                 else engineRef.current?.play();
               }}
               aria-label={isPlaying ? 'Pause' : 'Play'}
-              className="w-9 h-9 rounded-full bg-neutral-900 dark:bg-white text-white dark:text-neutral-900 hover:scale-[1.05] active:scale-[0.96] flex items-center justify-center transition-transform disabled:opacity-40"
+              className="w-10 h-10 md:w-9 md:h-9 rounded-full bg-neutral-900 dark:bg-white text-white dark:text-neutral-900 hover:scale-[1.05] active:scale-[0.96] flex items-center justify-center transition-transform disabled:opacity-40"
             >
               {isPlaying ? (
                 <Pause className="w-4 h-4 fill-current" />
@@ -2922,9 +2965,18 @@ export default function App() {
               disabled={!currentTrack}
               onClick={() => advanceTrack(false)}
               aria-label="Next track"
-              className="p-1.5 rounded-md text-neutral-600 dark:text-neutral-300 hover:text-neutral-900 dark:hover:text-white disabled:opacity-40"
+              className="min-h-[40px] min-w-[36px] md:min-h-0 md:min-w-0 flex items-center justify-center p-1.5 rounded-md text-neutral-600 dark:text-neutral-300 hover:text-neutral-900 dark:hover:text-white disabled:opacity-40"
             >
               <SkipForward className="w-4 h-4 fill-current" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setMiniMode(true)}
+              title="Open Mini Player"
+              aria-label="Open Mini Player"
+              className="md:hidden min-h-[40px] min-w-[36px] flex items-center justify-center p-1.5 rounded-md text-neutral-500 hover:text-neutral-900 dark:hover:text-white"
+            >
+              <Minimize2 className="w-4 h-4" />
             </button>
             <button
               type="button"
@@ -2932,7 +2984,7 @@ export default function App() {
               onClick={() => engineRef.current?.seekTo(currentTime + 10)}
               title="Fast forward 10s"
               aria-label="Fast forward 10 seconds"
-              className="hidden sm:inline-flex p-1.5 rounded-md text-neutral-500 hover:text-neutral-900 dark:hover:text-white disabled:opacity-40"
+              className="hidden md:inline-flex p-1.5 rounded-md text-neutral-500 hover:text-neutral-900 dark:hover:text-white disabled:opacity-40"
             >
               <FastForward className="w-4 h-4" />
             </button>
@@ -2942,7 +2994,7 @@ export default function App() {
                 setRepeat((r) => (r === 'off' ? 'all' : r === 'all' ? 'one' : 'off'))
               }
               aria-label={`Repeat mode: ${repeat}`}
-              className={`hidden sm:inline-flex p-1.5 rounded-md transition-colors ${
+              className={`hidden md:inline-flex p-1.5 rounded-md transition-colors ${
                 repeat !== 'off'
                   ? 'text-rose-500 bg-rose-500/10'
                   : 'text-neutral-400 hover:text-neutral-900 dark:hover:text-white'
@@ -2956,7 +3008,7 @@ export default function App() {
             </button>
           </div>
 
-          <div className="w-full flex items-center gap-2.5">
+          <div className="hidden md:flex w-full items-center gap-2.5">
             <span className="font-mono-num text-[11px] text-neutral-500 w-9 text-right">
               {formatTime(currentTime)}
             </span>

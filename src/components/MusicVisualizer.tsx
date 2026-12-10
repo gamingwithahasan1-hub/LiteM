@@ -2,7 +2,8 @@ import { useEffect, useRef } from 'react';
 import type { CoverPalette, RgbTriple } from '../lib/coverColor';
 import type { FrequencyReadResult } from './AudioEngine';
 
-export type VisualizerPreset = 'off' | 'silk' | 'orb' | 'strings';
+export type ActiveVisualizerStyle = 'silk' | 'orb' | 'strings';
+export type VisualizerPreset = 'off' | 'auto' | ActiveVisualizerStyle;
 export type ManualVisualizerTheme = 'midnight' | 'aurora' | 'ember' | 'lunar';
 export type VisualizerTheme = 'auto' | ManualVisualizerTheme;
 
@@ -57,7 +58,7 @@ export const VISUALIZER_THEMES: Record<ManualVisualizerTheme, ThemePalette> = {
 
 interface MusicVisualizerProps {
   enabled: boolean;
-  preset: Exclude<VisualizerPreset, 'off'>;
+  preset: ActiveVisualizerStyle;
   theme: VisualizerTheme;
   customPalette?: CoverPalette | null;
   isPlaying: boolean;
@@ -125,12 +126,21 @@ export function MusicVisualizer({
       ? customPalette || VISUALIZER_THEMES.midnight
       : VISUALIZER_THEMES[theme];
 
+  const seedNum = hashSeed(trackSeed);
+  const songDynamics = {
+    seedPhase: seedNum * 0.017,
+    tempoScale: 0.78 + ((seedNum % 55) / 100),
+    waveSpread: 0.22 + (((seedNum >> 4) % 32) / 100),
+    bassDrive: 0.65 + (((seedNum >> 7) % 35) / 100),
+    harmonicRatio: 1.9 + (((seedNum >> 10) % 18) / 10),
+  };
+
   const stateRef = useRef({
     isPlaying,
     volume,
     preset,
     targetPalette,
-    seedPhase: hashSeed(trackSeed) * 0.013,
+    ...songDynamics,
     getFrequencyData,
   });
 
@@ -139,7 +149,7 @@ export function MusicVisualizer({
     volume,
     preset,
     targetPalette,
-    seedPhase: hashSeed(trackSeed) * 0.013,
+    ...songDynamics,
     getFrequencyData,
   };
 
@@ -467,6 +477,10 @@ export function MusicVisualizer({
         preset: currentPreset,
         targetPalette: nextPal,
         seedPhase,
+        tempoScale,
+        waveSpread,
+        bassDrive,
+        harmonicRatio,
         getFrequencyData: readFreq,
       } = stateRef.current;
 
@@ -530,10 +544,17 @@ export function MusicVisualizer({
           targetVal = Math.min(1, Math.pow(avg, 0.86) * (1 + (b / BAND_COUNT) * 0.25));
         } else if (usePlaybackEnvelope) {
           const r = b / BAND_COUNT;
-          const kick = Math.pow(0.5 + 0.5 * Math.sin(t * 2.55), 3) * Math.exp(-r * 3.8);
-          const groove = (0.5 + 0.5 * Math.sin(t * 1.4 + b * 0.28)) * (1 - r * 0.55) * 0.42;
-          const air = (0.5 + 0.5 * Math.cos(t * 3.8 - b * 0.52)) * 0.18;
-          targetVal = Math.min(1, (kick * 0.78 + groove + air) * volScale);
+          const kick =
+            Math.pow(0.5 + 0.5 * Math.sin(t * 2.45 * tempoScale), 2.8) *
+            Math.exp(-r * 3.6) *
+            bassDrive;
+          const groove =
+            (0.5 + 0.5 * Math.sin(t * 1.35 * tempoScale + b * waveSpread)) *
+            (1 - r * 0.52) *
+            0.44;
+          const air =
+            (0.5 + 0.5 * Math.cos(t * 2.1 * harmonicRatio - b * (waveSpread * 1.65))) * 0.2;
+          targetVal = Math.min(1, (kick * 0.8 + groove + air) * volScale);
         }
 
         const lerp = targetVal > smoothBands[b] ? riseFactor : fallFactor;

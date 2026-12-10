@@ -55,6 +55,9 @@ interface NativeCallbacks {
   onNext: () => void;
   onPrev: () => void;
   onError: () => void;
+  onExternalPlayPause?: (playing: boolean) => void;
+  onExternalSeek?: (seconds: number) => void;
+  onExternalStop?: () => void;
   onAuthResult?: (payload: NativeAuthResult) => void;
 }
 
@@ -139,6 +142,9 @@ export const AudioEngine = forwardRef<AudioEngineHandle, AudioEngineProps>(
     const volumeRef = useRef(volume);
     const isPlayingRef = useRef(isPlaying);
     const lastPositionReportTsRef = useRef(0);
+    const lastExternalSyncTsRef = useRef(0);
+    const userPausedRef = useRef(false);
+    const autoResumeCountRef = useRef(0);
 
     const audioCtxRef = useRef<AudioContext | null>(null);
     const analyserRef = useRef<AnalyserNode | null>(null);
@@ -165,6 +171,28 @@ export const AudioEngine = forwardRef<AudioEngineHandle, AudioEngineProps>(
     latestTrackRef.current = track;
     volumeRef.current = volume;
     isPlayingRef.current = isPlaying;
+
+    const syncAndroidExternal = (
+      playing: boolean,
+      posSec = 0,
+      durSec = 0,
+      force = false
+    ) => {
+      const bridge = getAndroidBridge();
+      const active = latestTrackRef.current;
+      if (!bridge?.syncExternalState || !active || modeRef.current === 'native') return;
+      const now = Date.now();
+      if (!force && now - lastExternalSyncTsRef.current < 4500) return;
+      lastExternalSyncTsRef.current = now;
+      bridge.syncExternalState(
+        active.title,
+        active.artist,
+        active.album || 'LiteM',
+        playing,
+        Math.max(0, posSec),
+        Math.max(0, durSec || active.durationSec || 0)
+      );
+    };
 
     const resumeAudioContextIfNeeded = () => {
       if (audioCtxRef.current && audioCtxRef.current.state === 'suspended') {
@@ -215,22 +243,49 @@ export const AudioEngine = forwardRef<AudioEngineHandle, AudioEngineProps>(
 
     useImperativeHandle(ref, () => ({
       play: () => {
+        userPausedRef.current = false;
+        autoResumeCountRef.current = 0;
         if (modeRef.current === 'native') {
           getAndroidBridge()?.resume?.();
         } else if (modeRef.current === 'audio') {
           resumeAudioContextIfNeeded();
           audioRef.current?.play().catch(() => {});
+          syncAndroidExternal(
+            true,
+            audioRef.current?.currentTime || 0,
+            audioRef.current?.duration || 0,
+            true
+          );
         } else {
           ytPlayerRef.current?.playVideo();
+          syncAndroidExternal(
+            true,
+            ytPlayerRef.current?.getCurrentTime?.() || 0,
+            ytPlayerRef.current?.getDuration?.() || 0,
+            true
+          );
         }
       },
       pause: () => {
+        userPausedRef.current = true;
         if (modeRef.current === 'native') {
           getAndroidBridge()?.pause?.();
         } else if (modeRef.current === 'audio') {
           audioRef.current?.pause();
+          syncAndroidExternal(
+            false,
+            audioRef.current?.currentTime || 0,
+            audioRef.current?.duration || 0,
+            true
+          );
         } else {
           ytPlayerRef.current?.pauseVideo();
+          syncAndroidExternal(
+            false,
+            ytPlayerRef.current?.getCurrentTime?.() || 0,
+            ytPlayerRef.current?.getDuration?.() || 0,
+            true
+          );
         }
       },
       seekTo: (seconds: number) => {
@@ -239,8 +294,15 @@ export const AudioEngine = forwardRef<AudioEngineHandle, AudioEngineProps>(
           getAndroidBridge()?.seekTo?.(clamped);
         } else if (modeRef.current === 'audio' && audioRef.current) {
           audioRef.current.currentTime = clamped;
+          syncAndroidExternal(isPlayingRef.current, clamped, audioRef.current.duration || 0, true);
         } else if (ytPlayerRef.current && typeof ytPlayerRef.current.seekTo === 'function') {
           ytPlayerRef.current.seekTo(clamped, true);
+          syncAndroidExternal(
+            isPlayingRef.current,
+            clamped,
+            ytPlayerRef.current.getDuration?.() || 0,
+            true
+          );
         }
       },
       setVolume: (vol: number) => {
@@ -302,6 +364,44 @@ export const AudioEngine = forwardRef<AudioEngineHandle, AudioEngineProps>(
           callbacksRef.current.onStatusMessage('Playback error — skipping to next.');
           callbacksRef.current.onEnded();
         },
+        onExternalPlayPause: (playing: boolean) => {
+          if (playing) {
+            userPausedRef.current = false;
+            autoResumeCountRef.current = 0;
+            if (modeRef.current === 'audio') {
+              resumeAudioContextIfNeeded();
+              audioRef.current?.play().catch(() => {});
+            } else if (modeRef.current === 'embed') {
+              ytPlayerRef.current?.playVideo();
+            }
+          } else {
+            userPausedRef.current = true;
+            if (modeRef.current === 'audio') {
+              audioRef.current?.pause();
+            } else if (modeRef.current === 'embed') {
+              ytPlayerRef.current?.pauseVideo();
+            }
+          }
+          callbacksRef.current.onPlayStateChange(playing);
+        },
+        onExternalSeek: (seconds: number) => {
+          const clamped = Math.max(0, seconds);
+          if (modeRef.current === 'audio' && audioRef.current) {
+            audioRef.current.currentTime = clamped;
+          } else if (
+            modeRef.current === 'embed' &&
+            ytPlayerRef.current &&
+            typeof ytPlayerRef.current.seekTo === 'function'
+          ) {
+            ytPlayerRef.current.seekTo(clamped, true);
+          }
+        },
+        onExternalStop: () => {
+          userPausedRef.current = true;
+          audioRef.current?.pause();
+          ytPlayerRef.current?.pauseVideo();
+          callbacksRef.current.onPlayStateChange(false);
+        },
         onAuthResult: (payload: NativeAuthResult) => {
           if (payload && (payload.idToken || payload.accessToken)) {
             window.__litemPendingNativeAuth = payload;
@@ -317,9 +417,19 @@ export const AudioEngine = forwardRef<AudioEngineHandle, AudioEngineProps>(
     // Immediately sync time once when screen turns back on / tab becomes visible
     useEffect(() => {
       const onVisibility = () => {
-        if (!document.hidden && modeRef.current === 'audio' && audioRef.current) {
+        if (document.hidden) return;
+        if (modeRef.current === 'audio' && audioRef.current) {
           const el = audioRef.current;
           callbacksRef.current.onTimeUpdate(el.currentTime || 0, el.duration || 0);
+        } else if (modeRef.current === 'embed' && ytPlayerRef.current) {
+          try {
+            const cur = ytPlayerRef.current.getCurrentTime?.() || 0;
+            const dur =
+              ytPlayerRef.current.getDuration?.() || latestTrackRef.current?.durationSec || 0;
+            callbacksRef.current.onTimeUpdate(cur, dur);
+          } catch {
+            // Ignore transient reads
+          }
         }
       };
       document.addEventListener('visibilitychange', onVisibility);
@@ -404,6 +514,7 @@ export const AudioEngine = forwardRef<AudioEngineHandle, AudioEngineProps>(
             if (!document.hidden) {
               callbacksRef.current.onTimeUpdate(cur, dur);
             }
+            syncAndroidExternal(true, cur, dur, false);
           } catch {
             // Ignore transient player reads
           }
@@ -487,16 +598,19 @@ export const AudioEngine = forwardRef<AudioEngineHandle, AudioEngineProps>(
 
         // Low-overhead offscreen audio-only iframe playback
         modeRef.current = 'embed';
+        userPausedRef.current = false;
+        autoResumeCountRef.current = 0;
         embedProgressRef.current = {
           videoId: track.videoId,
           lastTime: 0,
           retries: 0,
         };
-        androidBridge?.stop?.();
         if (audioRef.current) {
           audioRef.current.pause();
           audioRef.current.removeAttribute('src');
         }
+        // Keep Android foreground playback service + wake lock active immediately during track transitions
+        syncAndroidExternal(true, 0, track.durationSec || 0, true);
 
         await ensureYouTubeIframeApi();
         if (cancelled || latestTrackIdRef.current !== track.videoId || !ytHostRef.current) return;
@@ -552,6 +666,7 @@ export const AudioEngine = forwardRef<AudioEngineHandle, AudioEngineProps>(
               const prog = embedProgressRef.current;
 
               if (event.data === states.PLAYING) {
+                autoResumeCountRef.current = 0;
                 callbacksRef.current.onPlayStateChange(true);
                 const cur = event.target.getCurrentTime() || 0;
                 const dur = event.target.getDuration() || activeTrack?.durationSec || 0;
@@ -559,8 +674,37 @@ export const AudioEngine = forwardRef<AudioEngineHandle, AudioEngineProps>(
                   prog.lastTime = Math.max(prog.lastTime, cur);
                 }
                 callbacksRef.current.onTimeUpdate(cur, dur);
+                syncAndroidExternal(true, cur, dur, true);
               } else if (event.data === states.PAUSED) {
+                const cur = event.target.getCurrentTime() || 0;
+                const dur = event.target.getDuration() || activeTrack?.durationSec || 0;
+
+                // If Android OEM background transition paused WebView without user request, resume once cleanly
+                if (
+                  getAndroidBridge() &&
+                  !userPausedRef.current &&
+                  isPlayingRef.current &&
+                  autoResumeCountRef.current < 2
+                ) {
+                  autoResumeCountRef.current += 1;
+                  window.setTimeout(() => {
+                    if (
+                      !userPausedRef.current &&
+                      isPlayingRef.current &&
+                      modeRef.current === 'embed'
+                    ) {
+                      try {
+                        event.target.playVideo();
+                      } catch {
+                        // Ignore
+                      }
+                    }
+                  }, 250);
+                  return;
+                }
+
                 callbacksRef.current.onPlayStateChange(false);
+                syncAndroidExternal(false, cur, dur, true);
               } else if (event.data === states.ENDED) {
                 const cur = event.target.getCurrentTime() || prog.lastTime || 0;
                 const expectedDur = event.target.getDuration() || activeTrack?.durationSec || 0;

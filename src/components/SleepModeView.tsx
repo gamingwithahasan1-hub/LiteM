@@ -1,5 +1,5 @@
 import { Pause, Play, Power, SkipForward } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { resolveCoverPalette, type CoverPalette } from '../lib/coverColor';
 import type { MusicTrack } from '../types/music';
 import { Artwork } from './Artwork';
@@ -7,6 +7,7 @@ import type { FrequencyReadResult } from './AudioEngine';
 import {
   MusicVisualizer,
   VISUALIZER_THEMES,
+  type ActiveVisualizerStyle,
   type VisualizerPreset,
   type VisualizerTheme,
 } from './MusicVisualizer';
@@ -28,12 +29,43 @@ interface SleepModeViewProps {
 
 const MODE_OPTIONS: Array<{ id: VisualizerPreset; label: string }> = [
   { id: 'off', label: 'Off' },
+  { id: 'auto', label: 'Auto' },
   { id: 'silk', label: 'Silk' },
   { id: 'orb', label: 'Orb' },
   { id: 'strings', label: 'Strings' },
 ];
 
+const AUTO_STYLES: ActiveVisualizerStyle[] = ['silk', 'orb', 'strings'];
 const MANUAL_THEMES = Object.values(VISUALIZER_THEMES);
+
+function pickStyleForTrack(track: MusicTrack | null, prevStyle?: ActiveVisualizerStyle | null): ActiveVisualizerStyle {
+  if (!track) return 'silk';
+  const text = `${track.title} ${track.artist}`.toLowerCase();
+  let candidate: ActiveVisualizerStyle | null = null;
+  if (/\b(acoustic|guitar|piano|unplugged|violin|strings|ballad|instrumental|live)\b/.test(text)) {
+    candidate = 'strings';
+  } else if (/\b(phonk|edm|synth|bass|remix|club|trap|beat|electronic|night|8d|workout)\b/.test(text)) {
+    candidate = 'orb';
+  } else if (/\b(lofi|lo-fi|chill|slowed|reverb|ambient|sleep|dream|calm)\b/.test(text)) {
+    candidate = 'silk';
+  }
+
+  let h = 2166136261;
+  const seed = `${track.videoId}|${track.title}`;
+  for (let i = 0; i < seed.length; i++) {
+    h ^= seed.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  const hashed = AUTO_STYLES[(h >>> 0) % AUTO_STYLES.length];
+  let chosen = candidate || hashed;
+
+  // Ensure consecutive songs visibly change style in Auto mode
+  if (prevStyle && chosen === prevStyle) {
+    const idx = AUTO_STYLES.indexOf(chosen);
+    chosen = AUTO_STYLES[(idx + 1) % AUTO_STYLES.length];
+  }
+  return chosen;
+}
 
 export function SleepModeView({
   track,
@@ -50,6 +82,22 @@ export function SleepModeView({
   onExit,
 }: SleepModeViewProps) {
   const [coverPalette, setCoverPalette] = useState<CoverPalette | null>(null);
+  const autoTrackHistoryRef = useRef<{ videoId: string; style: ActiveVisualizerStyle } | null>(null);
+
+  const resolvedStyle: ActiveVisualizerStyle = useMemo(() => {
+    if (visualizerMode !== 'auto' && visualizerMode !== 'off') {
+      return visualizerMode;
+    }
+    const vid = track?.videoId || '';
+    if (autoTrackHistoryRef.current?.videoId === vid) {
+      return autoTrackHistoryRef.current.style;
+    }
+    const nextStyle = pickStyleForTrack(track, autoTrackHistoryRef.current?.style);
+    if (vid) {
+      autoTrackHistoryRef.current = { videoId: vid, style: nextStyle };
+    }
+    return nextStyle;
+  }, [track, visualizerMode]);
 
   // Extract dominant & secondary colors from the song's cover art automatically
   useEffect(() => {
@@ -76,12 +124,12 @@ export function SleepModeView({
       {/* Optional modern canvas visualizer background */}
       <MusicVisualizer
         enabled={visualizerMode !== 'off'}
-        preset={visualizerMode === 'off' ? 'silk' : visualizerMode}
+        preset={resolvedStyle}
         theme={visualizerTheme}
         customPalette={coverPalette}
         isPlaying={isPlaying}
         volume={volume}
-        trackSeed={track?.videoId}
+        trackSeed={`${track?.videoId || 'litem'}:${track?.title || ''}`}
         getFrequencyData={getFrequencyData}
       />
 
@@ -148,8 +196,8 @@ export function SleepModeView({
       </div>
 
       {/* Quiet unobtrusive bottom ambient visualizer bar (dims at rest so OLED stays calm) */}
-      <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-10 flex items-center gap-2 px-2 py-1.5 rounded-xl border border-white/[0.08] bg-[#0a0a0c]/85 opacity-55 hover:opacity-100 focus-within:opacity-100 transition-opacity max-w-[92vw]">
-        <div className="flex items-center gap-0.5" role="group" aria-label="Visualizer style">
+      <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-10 flex items-center gap-2 px-2.5 py-1.5 rounded-xl border border-white/[0.08] bg-[#0a0a0c]/85 opacity-75 hover:opacity-100 focus-within:opacity-100 transition-opacity max-w-[94vw] overflow-x-auto">
+        <div className="flex items-center gap-0.5 shrink-0" role="group" aria-label="Visualizer style">
           {MODE_OPTIONS.map((opt) => {
             const active = visualizerMode === opt.id;
             return (
@@ -172,7 +220,7 @@ export function SleepModeView({
         {visualizerMode !== 'off' && (
           <>
             <span className="w-px h-3.5 bg-white/10 shrink-0" aria-hidden="true" />
-            <div className="flex items-center gap-1.5 pr-1" role="group" aria-label="Visualizer theme">
+            <div className="flex items-center gap-1.5 pr-1 shrink-0" role="group" aria-label="Visualizer theme">
               <button
                 type="button"
                 onClick={() => onSelectVisualizerTheme('auto')}

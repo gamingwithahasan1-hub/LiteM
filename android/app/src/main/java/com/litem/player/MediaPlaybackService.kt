@@ -33,10 +33,14 @@ class MediaPlaybackService : Service() {
         fun onNextRequested()
         fun onPrevRequested()
         fun onPlaybackError()
+        fun onExternalPlayPauseRequested(playing: Boolean)
+        fun onExternalSeekRequested(seconds: Double)
+        fun onExternalStopRequested()
     }
 
     companion object {
         const val ACTION_PLAY_URL = "com.litem.player.ACTION_PLAY_URL"
+        const val ACTION_SYNC_EXTERNAL = "com.litem.player.ACTION_SYNC_EXTERNAL"
         const val ACTION_PAUSE = "com.litem.player.ACTION_PAUSE"
         const val ACTION_RESUME = "com.litem.player.ACTION_RESUME"
         const val ACTION_TOGGLE = "com.litem.player.ACTION_TOGGLE"
@@ -52,6 +56,9 @@ class MediaPlaybackService : Service() {
         const val EXTRA_ALBUM = "album"
         const val EXTRA_SEEK_SEC = "seek_sec"
         const val EXTRA_VOLUME = "volume"
+        const val EXTRA_PLAYING = "playing"
+        const val EXTRA_POSITION_SEC = "position_sec"
+        const val EXTRA_DURATION_SEC = "duration_sec"
 
         private const val CHANNEL_ID = "litem_playback_channel"
         private const val NOTIF_ID = 4101
@@ -73,6 +80,10 @@ class MediaPlaybackService : Service() {
     private var currentVolume: Float = 0.8f
     private var isPrepared: Boolean = false
     private var isPlaying: Boolean = false
+    private var externalMode: Boolean = false
+    private var externalPositionMs: Long = 0L
+    private var externalDurationMs: Long = -1L
+    private var isForeground: Boolean = false
 
     private val handler = Handler(Looper.getMainLooper())
     private val progressRunnable = object : Runnable {
@@ -200,6 +211,7 @@ class MediaPlaybackService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_PLAY_URL -> {
+                externalMode = false
                 val url = intent.getStringExtra(EXTRA_URL)
                 currentTitle = intent.getStringExtra(EXTRA_TITLE) ?: "LiteM"
                 currentArtist = intent.getStringExtra(EXTRA_ARTIST) ?: "LiteM"
@@ -207,6 +219,15 @@ class MediaPlaybackService : Service() {
                 if (!url.isNullOrBlank()) {
                     playStreamUrl(url)
                 }
+            }
+            ACTION_SYNC_EXTERNAL -> {
+                val title = intent.getStringExtra(EXTRA_TITLE) ?: "LiteM"
+                val artist = intent.getStringExtra(EXTRA_ARTIST) ?: "Ad-free music"
+                val album = intent.getStringExtra(EXTRA_ALBUM) ?: "LiteM"
+                val playing = intent.getBooleanExtra(EXTRA_PLAYING, false)
+                val posSec = intent.getDoubleExtra(EXTRA_POSITION_SEC, 0.0)
+                val durSec = intent.getDoubleExtra(EXTRA_DURATION_SEC, 0.0)
+                syncExternalSession(title, artist, album, playing, posSec, durSec)
             }
             ACTION_PAUSE -> pausePlayback()
             ACTION_RESUME -> resumePlayback()
@@ -225,6 +246,51 @@ class MediaPlaybackService : Service() {
             ACTION_STOP -> stopPlayback()
         }
         return START_NOT_STICKY
+    }
+
+    private fun syncExternalSession(
+        title: String,
+        artist: String,
+        album: String,
+        playing: Boolean,
+        posSec: Double,
+        durSec: Double
+    ) {
+        if (!externalMode) {
+            handler.removeCallbacks(progressRunnable)
+            try {
+                player?.reset()
+                player?.release()
+            } catch (_: Throwable) {
+            }
+            player = null
+            isPrepared = false
+        }
+
+        externalMode = true
+        val trackChanged = currentTitle != title || currentArtist != artist
+        currentTitle = title
+        currentArtist = artist
+        currentAlbum = album
+        externalPositionMs = (posSec.coerceAtLeast(0.0) * 1000.0).toLong()
+        externalDurationMs = if (durSec > 0) (durSec * 1000.0).toLong() else -1L
+        val wasPlaying = isPlaying
+        isPlaying = playing
+
+        if (playing) {
+            requestFocus()
+            acquireLocks()
+        } else {
+            releaseLocks()
+        }
+
+        if (trackChanged || externalDurationMs > 0) {
+            updateSessionMetadata(externalDurationMs)
+        }
+        updateSessionPlaybackState(playing, externalPositionMs)
+        if (!isForeground || trackChanged || wasPlaying != playing) {
+            promoteToForeground(playing)
+        }
     }
 
     private fun requestFocus(): Boolean {
@@ -322,6 +388,14 @@ class MediaPlaybackService : Service() {
     }
 
     private fun pausePlayback() {
+        if (externalMode) {
+            isPlaying = false
+            releaseLocks()
+            updateSessionPlaybackState(false, externalPositionMs)
+            promoteToForeground(false)
+            listener?.onExternalPlayPauseRequested(false)
+            return
+        }
         val p = player ?: return
         if (isPrepared && isPlaying) {
             try {
@@ -339,6 +413,15 @@ class MediaPlaybackService : Service() {
     }
 
     private fun resumePlayback() {
+        if (externalMode) {
+            requestFocus()
+            acquireLocks()
+            isPlaying = true
+            updateSessionPlaybackState(true, externalPositionMs)
+            promoteToForeground(true)
+            listener?.onExternalPlayPauseRequested(true)
+            return
+        }
         val p = player ?: return
         if (!isPrepared) return
         requestFocus()
@@ -355,6 +438,12 @@ class MediaPlaybackService : Service() {
     }
 
     private fun seekToSec(seconds: Double) {
+        if (externalMode) {
+            externalPositionMs = (seconds.coerceAtLeast(0.0) * 1000.0).toLong()
+            updateSessionPlaybackState(isPlaying, externalPositionMs)
+            listener?.onExternalSeekRequested(seconds.coerceAtLeast(0.0))
+            return
+        }
         val p = player ?: return
         if (!isPrepared) return
         val targetMs = (seconds.coerceAtLeast(0.0) * 1000.0).toInt()
@@ -368,6 +457,8 @@ class MediaPlaybackService : Service() {
     }
 
     private fun stopPlayback() {
+        val wasExternal = externalMode
+        externalMode = false
         isPrepared = false
         isPlaying = false
         handler.removeCallbacks(progressRunnable)
@@ -386,7 +477,11 @@ class MediaPlaybackService : Service() {
             @Suppress("DEPRECATION")
             stopForeground(true)
         }
+        isForeground = false
         stopSelf()
+        if (wasExternal) {
+            listener?.onExternalStopRequested()
+        }
     }
 
     private fun updateSessionMetadata(durationMs: Long) {
@@ -424,6 +519,7 @@ class MediaPlaybackService : Service() {
         } else {
             startForeground(NOTIF_ID, notif)
         }
+        isForeground = true
     }
 
     private fun buildNotification(playing: Boolean): Notification {

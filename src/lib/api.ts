@@ -8,6 +8,14 @@ const SERVER_URL_STORAGE_KEY = 'litem_server_url';
 export interface LiteMAndroidBridge {
   isNativeAudioSupported?: () => boolean;
   openExternalUrl?: (url: string) => void;
+  syncExternalState?: (
+    title: string,
+    artist: string,
+    album: string,
+    playing: boolean,
+    positionSec: number,
+    durationSec: number
+  ) => void;
   playTrack?: (
     url: string,
     title: string,

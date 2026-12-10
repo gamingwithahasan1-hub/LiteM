@@ -174,10 +174,35 @@ function extractPaletteFromPixels(pixels: Uint8ClampedArray): CoverPalette {
   };
 }
 
-function buildSampleUrl(thumbnailUrl?: string, videoId?: string): string | null {
-  if (thumbnailUrl && thumbnailUrl.startsWith('/')) {
-    return thumbnailUrl;
+function buildDeterministicSongPalette(thumbnailUrl?: string, videoId?: string): CoverPalette {
+  const seedStr = `${videoId || ''}|${thumbnailUrl || 'litem'}`;
+  let h = 2166136261;
+  for (let i = 0; i < seedStr.length; i++) {
+    h ^= seedStr.charCodeAt(i);
+    h = Math.imul(h, 16777619);
   }
+  const hue1 = (h >>> 0) % 360;
+  const hueOffset = 42 + ((h >>> 8) % 120);
+  const hue2 = (hue1 + hueOffset) % 360;
+  const primary = hslToRgb(hue1, 0.72, 0.62);
+  const secondary = hslToRgb(hue2, 0.68, 0.66);
+  const highlight = hslToRgb(hue2, 0.76, 0.8);
+  const glow = hslToRgb(hue1, 0.64, 0.25);
+  return {
+    primary,
+    secondary,
+    highlight,
+    glow,
+    swatch: `rgb(${primary[0]}, ${primary[1]}, ${primary[2]})`,
+  };
+}
+
+function buildSampleCandidates(thumbnailUrl?: string, videoId?: string): string[] {
+  const urls: string[] = [];
+  if (thumbnailUrl && thumbnailUrl.startsWith('/')) {
+    urls.push(thumbnailUrl);
+  }
+
   const params = new URLSearchParams();
   if (thumbnailUrl && thumbnailUrl.startsWith('https://')) {
     params.set('url', thumbnailUrl);
@@ -186,7 +211,65 @@ function buildSampleUrl(thumbnailUrl?: string, videoId?: string): string | null 
     params.set('videoId', videoId);
   }
   const qs = params.toString();
-  return qs ? apiUrl(`/api/music/cover-sample?${qs}`) : null;
+  if (qs) {
+    urls.push(apiUrl(`/api/music/cover-sample?${qs}`));
+  }
+
+  // Direct CORS-friendly YouTube image endpoints (access-control-allow-origin: *)
+  if (videoId && /^[a-zA-Z0-9_-]{4,32}$/.test(videoId)) {
+    urls.push(`https://i.ytimg.com/vi/${videoId}/mqdefault.jpg`);
+    urls.push(`https://i.ytimg.com/vi/${videoId}/default.jpg`);
+  }
+
+  if (thumbnailUrl && thumbnailUrl.startsWith('https://') && !urls.includes(thumbnailUrl)) {
+    urls.push(thumbnailUrl);
+  }
+
+  return Array.from(new Set(urls));
+}
+
+function tryExtractImageUrl(url: string): Promise<CoverPalette | null> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.decoding = 'async';
+
+    let settled = false;
+    const finish = (val: CoverPalette | null) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+
+    const timeout = window.setTimeout(() => finish(null), 5000);
+
+    img.onload = () => {
+      window.clearTimeout(timeout);
+      try {
+        const size = 16;
+        const canvas = document.createElement('canvas');
+        canvas.width = size;
+        canvas.height = size;
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        if (!ctx) {
+          finish(null);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, size, size);
+        const imageData = ctx.getImageData(0, 0, size, size);
+        finish(extractPaletteFromPixels(imageData.data));
+      } catch {
+        finish(null);
+      }
+    };
+
+    img.onerror = () => {
+      window.clearTimeout(timeout);
+      finish(null);
+    };
+
+    img.src = url;
+  });
 }
 
 function setBoundedCache(key: string, val: CoverPalette) {
@@ -201,9 +284,13 @@ export function resolveCoverPalette(
   thumbnailUrl?: string,
   videoId?: string
 ): Promise<CoverPalette> {
-  const sampleUrl = buildSampleUrl(thumbnailUrl, videoId);
-  if (!sampleUrl) {
-    return Promise.resolve(DEFAULT_FALLBACK_PALETTE);
+  const candidates = buildSampleCandidates(thumbnailUrl, videoId);
+  if (candidates.length === 0) {
+    return Promise.resolve(
+      videoId || thumbnailUrl
+        ? buildDeterministicSongPalette(thumbnailUrl, videoId)
+        : DEFAULT_FALLBACK_PALETTE
+    );
   }
 
   const cacheKey = `${videoId || ''}|${thumbnailUrl || ''}`;
@@ -213,40 +300,22 @@ export function resolveCoverPalette(
   const pending = inFlightCache.get(cacheKey);
   if (pending) return pending;
 
-  const task = new Promise<CoverPalette>((resolve) => {
-    const img = new Image();
-    img.decoding = 'async';
-
-    img.onload = () => {
-      try {
-        const size = 16;
-        const canvas = document.createElement('canvas');
-        canvas.width = size;
-        canvas.height = size;
-        const ctx = canvas.getContext('2d', { willReadFrequently: true });
-        if (!ctx) {
-          resolve(DEFAULT_FALLBACK_PALETTE);
-          return;
+  const task = (async () => {
+    try {
+      for (const candidateUrl of candidates) {
+        const extracted = await tryExtractImageUrl(candidateUrl);
+        if (extracted) {
+          setBoundedCache(cacheKey, extracted);
+          return extracted;
         }
-        ctx.drawImage(img, 0, 0, size, size);
-        const imageData = ctx.getImageData(0, 0, size, size);
-        const extracted = extractPaletteFromPixels(imageData.data);
-        setBoundedCache(cacheKey, extracted);
-        resolve(extracted);
-      } catch {
-        resolve(DEFAULT_FALLBACK_PALETTE);
-      } finally {
-        inFlightCache.delete(cacheKey);
       }
-    };
-
-    img.onerror = () => {
+      const seeded = buildDeterministicSongPalette(thumbnailUrl, videoId);
+      setBoundedCache(cacheKey, seeded);
+      return seeded;
+    } finally {
       inFlightCache.delete(cacheKey);
-      resolve(DEFAULT_FALLBACK_PALETTE);
-    };
-
-    img.src = sampleUrl;
-  });
+    }
+  })();
 
   inFlightCache.set(cacheKey, task);
   return task;

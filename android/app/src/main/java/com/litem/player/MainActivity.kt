@@ -5,12 +5,14 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.Dialog
 import android.content.ComponentCallbacks2
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Message
+import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
@@ -25,7 +27,28 @@ import org.json.JSONObject
 
 class MainActivity : Activity(), MediaPlaybackService.PlaybackListener {
 
-    private lateinit var webView: WebView
+    private class LiteMWebView(context: Context) : WebView(context) {
+        @Volatile
+        var keepAliveInBackground: Boolean = false
+
+        override fun onWindowVisibilityChanged(visibility: Int) {
+            if (keepAliveInBackground && visibility != View.VISIBLE) {
+                super.onWindowVisibilityChanged(View.VISIBLE)
+            } else {
+                super.onWindowVisibilityChanged(visibility)
+            }
+        }
+
+        override fun onVisibilityChanged(changedView: View, visibility: Int) {
+            if (keepAliveInBackground && visibility != View.VISIBLE) {
+                super.onVisibilityChanged(changedView, View.VISIBLE)
+            } else {
+                super.onVisibilityChanged(changedView, visibility)
+            }
+        }
+    }
+
+    private lateinit var webView: LiteMWebView
     private var pendingAuthUri: Uri? = null
     private var pageReady: Boolean = false
     private var authPopupDialog: Dialog? = null
@@ -74,8 +97,11 @@ class MainActivity : Activity(), MediaPlaybackService.PlaybackListener {
 
         CookieManager.getInstance().setAcceptCookie(true)
 
-        webView = WebView(this).apply {
+        webView = LiteMWebView(this).apply {
             setBackgroundColor(0xFF000000.toInt())
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+            }
             settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
@@ -208,6 +234,14 @@ class MainActivity : Activity(), MediaPlaybackService.PlaybackListener {
         webView.loadUrl("https://appassets.androidplatform.net/index.html")
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (::webView.isInitialized) {
+            webView.onResume()
+            webView.resumeTimers()
+        }
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
@@ -252,10 +286,20 @@ class MainActivity : Activity(), MediaPlaybackService.PlaybackListener {
             this.action = action
             extras()
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && action == MediaPlaybackService.ACTION_PLAY_URL) {
-            startForegroundService(intent)
-        } else {
-            startService(intent)
+        val needsForeground = action == MediaPlaybackService.ACTION_PLAY_URL ||
+            (action == MediaPlaybackService.ACTION_SYNC_EXTERNAL &&
+                intent.getBooleanExtra(MediaPlaybackService.EXTRA_PLAYING, false))
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && needsForeground) {
+                startForegroundService(intent)
+            } else {
+                startService(intent)
+            }
+        } catch (_: Throwable) {
+            try {
+                startService(intent)
+            } catch (_: Throwable) {
+            }
         }
     }
 
@@ -289,6 +333,28 @@ class MainActivity : Activity(), MediaPlaybackService.PlaybackListener {
 
     override fun onPlaybackError() {
         evalBridge("onError()")
+    }
+
+    override fun onExternalPlayPauseRequested(playing: Boolean) {
+        runOnUiThread {
+            if (::webView.isInitialized) {
+                webView.keepAliveInBackground = playing
+            }
+        }
+        evalBridge("onExternalPlayPause?.($playing)")
+    }
+
+    override fun onExternalSeekRequested(seconds: Double) {
+        evalBridge("onExternalSeek?.($seconds)")
+    }
+
+    override fun onExternalStopRequested() {
+        runOnUiThread {
+            if (::webView.isInitialized) {
+                webView.keepAliveInBackground = false
+            }
+        }
+        evalBridge("onExternalStop?.()")
     }
 
     @Suppress("DEPRECATION")
@@ -337,7 +403,36 @@ class MainActivity : Activity(), MediaPlaybackService.PlaybackListener {
         }
 
         @JavascriptInterface
+        fun syncExternalState(
+            title: String,
+            artist: String,
+            album: String,
+            playing: Boolean,
+            positionSec: Double,
+            durationSec: Double
+        ) {
+            runOnUiThread {
+                if (::webView.isInitialized) {
+                    webView.keepAliveInBackground = playing
+                }
+            }
+            startServiceCommand(MediaPlaybackService.ACTION_SYNC_EXTERNAL) {
+                putExtra(MediaPlaybackService.EXTRA_TITLE, title)
+                putExtra(MediaPlaybackService.EXTRA_ARTIST, artist)
+                putExtra(MediaPlaybackService.EXTRA_ALBUM, album)
+                putExtra(MediaPlaybackService.EXTRA_PLAYING, playing)
+                putExtra(MediaPlaybackService.EXTRA_POSITION_SEC, positionSec)
+                putExtra(MediaPlaybackService.EXTRA_DURATION_SEC, durationSec)
+            }
+        }
+
+        @JavascriptInterface
         fun playTrack(url: String, title: String, artist: String, album: String, artworkUrl: String) {
+            runOnUiThread {
+                if (::webView.isInitialized) {
+                    webView.keepAliveInBackground = false
+                }
+            }
             startServiceCommand(MediaPlaybackService.ACTION_PLAY_URL) {
                 putExtra(MediaPlaybackService.EXTRA_URL, url)
                 putExtra(MediaPlaybackService.EXTRA_TITLE, title)
@@ -348,6 +443,11 @@ class MainActivity : Activity(), MediaPlaybackService.PlaybackListener {
 
         @JavascriptInterface
         fun pause() {
+            runOnUiThread {
+                if (::webView.isInitialized) {
+                    webView.keepAliveInBackground = false
+                }
+            }
             startServiceCommand(MediaPlaybackService.ACTION_PAUSE)
         }
 
@@ -372,6 +472,11 @@ class MainActivity : Activity(), MediaPlaybackService.PlaybackListener {
 
         @JavascriptInterface
         fun stop() {
+            runOnUiThread {
+                if (::webView.isInitialized) {
+                    webView.keepAliveInBackground = false
+                }
+            }
             startServiceCommand(MediaPlaybackService.ACTION_STOP)
         }
     }
