@@ -1,4 +1,11 @@
-import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
+import {
+  GoogleAuthProvider,
+  onAuthStateChanged,
+  signInWithCredential,
+  signInWithPopup,
+  signOut,
+  type User,
+} from 'firebase/auth';
 import {
   Disc3,
   FastForward,
@@ -36,7 +43,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AndroidApkModal } from './components/AndroidApkModal';
 import { Artwork } from './components/Artwork';
-import { AudioEngine, type AudioEngineHandle } from './components/AudioEngine';
+import { AudioEngine, type AudioEngineHandle, type NativeAuthResult } from './components/AudioEngine';
 import { MiniPlayerView } from './components/MiniPlayerView';
 import type { VisualizerPreset, VisualizerTheme } from './components/MusicVisualizer';
 import { OfflineIndicator } from './components/OfflineIndicator';
@@ -317,6 +324,37 @@ export default function App() {
       }
     });
     return unsub;
+  }, []);
+
+  // Complete Android native deep-link Google auth if returned from system browser
+  useEffect(() => {
+    const applyNativeAuth = async (payload?: NativeAuthResult | null) => {
+      if (!payload || (!payload.idToken && !payload.accessToken)) return;
+      try {
+        const credential = GoogleAuthProvider.credential(
+          payload.idToken || null,
+          payload.accessToken || null
+        );
+        window.__litemPendingNativeAuth = null;
+        await signInWithCredential(auth, credential);
+        setDesktopAuthModalOpen(false);
+        setAuthError(null);
+      } catch (err) {
+        console.error('Native deep-link sign-in failed:', err);
+      }
+    };
+
+    if (window.__litemPendingNativeAuth) {
+      void applyNativeAuth(window.__litemPendingNativeAuth);
+    }
+
+    const onNativeAuth = (e: Event) => {
+      const detail = (e as CustomEvent<NativeAuthResult>).detail;
+      void applyNativeAuth(detail);
+    };
+
+    window.addEventListener('litem-native-auth', onNativeAuth);
+    return () => window.removeEventListener('litem-native-auth', onNativeAuth);
   }, []);
 
   // Load YouTube Music Home Feed (with IndexedDB cache)

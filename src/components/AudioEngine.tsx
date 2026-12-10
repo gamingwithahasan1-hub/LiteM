@@ -42,6 +42,12 @@ interface YTPlayerInstance {
   destroy: () => void;
 }
 
+export interface NativeAuthResult {
+  idToken?: string;
+  accessToken?: string;
+  displayName?: string;
+}
+
 interface NativeCallbacks {
   onTimeUpdate: (curSec: number, durSec: number) => void;
   onPlayStateChange: (playing: boolean) => void;
@@ -49,11 +55,13 @@ interface NativeCallbacks {
   onNext: () => void;
   onPrev: () => void;
   onError: () => void;
+  onAuthResult?: (payload: NativeAuthResult) => void;
 }
 
 declare global {
   interface Window {
     __litemNativeBridge?: NativeCallbacks;
+    __litemPendingNativeAuth?: NativeAuthResult | null;
     YT?: {
       Player: new (
         el: HTMLElement | string,
@@ -293,6 +301,12 @@ export const AudioEngine = forwardRef<AudioEngineHandle, AudioEngineProps>(
         onError: () => {
           callbacksRef.current.onStatusMessage('Playback error — skipping to next.');
           callbacksRef.current.onEnded();
+        },
+        onAuthResult: (payload: NativeAuthResult) => {
+          if (payload && (payload.idToken || payload.accessToken)) {
+            window.__litemPendingNativeAuth = payload;
+            window.dispatchEvent(new CustomEvent('litem-native-auth', { detail: payload }));
+          }
         },
       };
       return () => {

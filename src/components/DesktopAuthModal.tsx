@@ -1,7 +1,15 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { GoogleAuthProvider, signInWithCredential, signInWithPopup } from 'firebase/auth';
 import { auth, googleProvider } from '../lib/firebase';
-import { apiUrl, getSavedServerUrl, isTauri, safeFetchJson } from '../lib/api';
+import {
+  apiUrl,
+  DEFAULT_DEV_SERVER_URL,
+  getAndroidBridge,
+  getSavedServerUrl,
+  isTauri,
+  safeFetchJson,
+} from '../lib/api';
+import type { NativeAuthResult } from './AudioEngine';
 import { X, ExternalLink, KeyRound, Loader2, CheckCircle2, AlertCircle, UserCheck } from 'lucide-react';
 
 interface DesktopAuthModalProps {
@@ -31,6 +39,9 @@ function createDesktopSessionId(): string {
 }
 
 export function DesktopAuthModal({ isOpen, onClose, onSuccess }: DesktopAuthModalProps) {
+  const androidBridge = getAndroidBridge();
+  const isAndroidShell = Boolean(androidBridge);
+
   const [desktopBridgeReady, setDesktopBridgeReady] = useState(false);
   const [desktopSessionId, setDesktopSessionId] = useState<string>('');
   const [expressSession, setExpressSession] = useState<ExpressSessionData | null>(null);
@@ -71,6 +82,7 @@ export function DesktopAuthModal({ isOpen, onClose, onSuccess }: DesktopAuthModa
       try {
         const credential = GoogleAuthProvider.credential(idToken || null, accessToken || null);
         const cred = await signInWithCredential(auth, credential);
+        window.__litemPendingNativeAuth = null;
         setSuccessUser(cred.user.displayName || userDisplayName || cred.user.email || 'Google User');
         setStatusText('Successfully signed in!');
         if (popupRef.current && !popupRef.current.closed) {
@@ -88,6 +100,25 @@ export function DesktopAuthModal({ isOpen, onClose, onSuccess }: DesktopAuthModa
     },
     [cleanupPolling, onClose, onSuccess]
   );
+
+  const launchAndroidBrowserAuth = useCallback(() => {
+    const base =
+      getSavedServerUrl() || import.meta.env.VITE_API_BASE_URL?.trim() || DEFAULT_DEV_SERVER_URL;
+    const authUrl = `${base.replace(/\/+$/, '')}/desktop-login?android=1`;
+    setWaitingForBrowser(true);
+    setError(null);
+    setStatusText('Finish Google Sign-In in Chrome — tap "Return to LiteM App" when done.');
+
+    if (androidBridge?.openExternalUrl) {
+      androidBridge.openExternalUrl(authUrl);
+    } else {
+      try {
+        window.open(authUrl, '_blank', 'noopener,noreferrer');
+      } catch {
+        setError('Could not open browser. Add appassets.androidplatform.net in Firebase Auth Settings.');
+      }
+    }
+  }, [androidBridge]);
 
   const launchExternalBrowserBridge = useCallback(
     async (sid: string) => {
@@ -128,7 +159,7 @@ export function DesktopAuthModal({ isOpen, onClose, onSuccess }: DesktopAuthModa
         popup.focus();
       }
     } catch {
-      // Popup window may be suppressed; user can click relay button or use desktop bridge
+      // Popup window may be suppressed
     }
   }, []);
 
@@ -151,6 +182,14 @@ export function DesktopAuthModal({ isOpen, onClose, onSuccess }: DesktopAuthModa
 
       if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
         setStatusText('Sign-in cancelled. You can retry or use Browser Sign-In below.');
+      } else if (isAndroidShell) {
+        if (androidBridge?.openExternalUrl) {
+          launchAndroidBrowserAuth();
+        } else {
+          setError(
+            'Add appassets.androidplatform.net to Firebase Auth -> Authorized domains, or update the APK for one-tap Chrome login.'
+          );
+        }
       } else if (
         desktopBridgeReady &&
         desktopSessionId &&
@@ -161,7 +200,6 @@ export function DesktopAuthModal({ isOpen, onClose, onSuccess }: DesktopAuthModa
           lowerMsg.includes('popup') ||
           lowerMsg.includes('unauthorized'))
       ) {
-        // Automatically launch default system browser on Windows 10 and sync token back automatically
         await launchExternalBrowserBridge(desktopSessionId);
       } else if (desktopBridgeReady && desktopSessionId) {
         setError('In-app Google login was restricted by Windows WebView2. Opening your browser instead...');
@@ -185,6 +223,26 @@ export function DesktopAuthModal({ isOpen, onClose, onSuccess }: DesktopAuthModa
     setWaitingForBrowser(false);
     setExpressSession(null);
     cleanupPolling();
+
+    // 0. Check if Android already returned a pending native auth payload
+    const pending = window.__litemPendingNativeAuth;
+    if (pending && (pending.idToken || pending.accessToken)) {
+      setLoading(false);
+      await completeAuthWithTokens(pending.idToken, pending.accessToken, pending.displayName);
+      return;
+    }
+
+    // 0b. In Android APK shell, skip desktop localhost bridge and Express relay probe if offline
+    if (isAndroidShell) {
+      setDesktopBridgeReady(false);
+      setLoading(false);
+      setStatusText(
+        androidBridge?.openExternalUrl
+          ? 'Sign in directly or via your phone Chrome browser'
+          : 'Tap Sign in with Google below (or continue without signing in)'
+      );
+      return;
+    }
 
     // 1. Check for built-in Rust localhost desktop auth bridge first
     const { ok: pingOk, data: pingData } = await safeFetchJson<{ ok?: boolean; desktop?: boolean }>(
@@ -260,7 +318,13 @@ export function DesktopAuthModal({ isOpen, onClose, onSuccess }: DesktopAuthModa
 
     setLoading(false);
     setStatusText('Ready for Google sign-in');
-  }, [cleanupPolling, completeAuthWithTokens, openExpressRelayWindow]);
+  }, [
+    androidBridge?.openExternalUrl,
+    cleanupPolling,
+    completeAuthWithTokens,
+    isAndroidShell,
+    openExpressRelayWindow,
+  ]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -274,9 +338,18 @@ export function DesktopAuthModal({ isOpen, onClose, onSuccess }: DesktopAuthModa
       }
     };
 
+    const handleNativeAuth = (event: Event) => {
+      const detail = (event as CustomEvent<NativeAuthResult>).detail;
+      if (detail && (detail.idToken || detail.accessToken)) {
+        void completeAuthWithTokens(detail.idToken, detail.accessToken, detail.displayName);
+      }
+    };
+
     window.addEventListener('message', handleMessage);
+    window.addEventListener('litem-native-auth', handleNativeAuth);
     return () => {
       window.removeEventListener('message', handleMessage);
+      window.removeEventListener('litem-native-auth', handleNativeAuth);
     };
   }, [isOpen, completeAuthWithTokens]);
 
@@ -376,7 +449,7 @@ export function DesktopAuthModal({ isOpen, onClose, onSuccess }: DesktopAuthModa
 
             <div className="p-4 rounded-xl bg-zinc-900/60 border border-white/5 space-y-3">
               <div className="flex items-center justify-between text-xs text-zinc-400">
-                <span>Desktop Sign-In</span>
+                <span>{isAndroidShell ? 'Mobile Sign-In' : 'Desktop Sign-In'}</span>
                 <span className="flex items-center gap-1.5 text-rose-400 font-medium">
                   {busyDirect || loading || waitingForBrowser ? (
                     <>
@@ -421,6 +494,17 @@ export function DesktopAuthModal({ isOpen, onClose, onSuccess }: DesktopAuthModa
                 Sign in with Google
               </button>
 
+              {isAndroidShell && androidBridge?.openExternalUrl && (
+                <button
+                  type="button"
+                  onClick={launchAndroidBrowserAuth}
+                  className="w-full flex items-center justify-center gap-2 py-2 px-3 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 hover:text-white font-medium text-[11px] transition"
+                >
+                  <ExternalLink className="w-3.5 h-3.5 text-rose-400" />
+                  Use Phone Browser (Auto-Returns to App)
+                </button>
+              )}
+
               {desktopBridgeReady && desktopSessionId && (
                 <button
                   type="button"
@@ -432,7 +516,7 @@ export function DesktopAuthModal({ isOpen, onClose, onSuccess }: DesktopAuthModa
                 </button>
               )}
 
-              {!desktopBridgeReady && expressSession && (
+              {!isAndroidShell && !desktopBridgeReady && expressSession && (
                 <button
                   type="button"
                   onClick={() => openExpressRelayWindow(expressSession.authUrl)}
@@ -444,7 +528,7 @@ export function DesktopAuthModal({ isOpen, onClose, onSuccess }: DesktopAuthModa
               )}
             </div>
 
-            {!desktopBridgeReady && expressSession && (
+            {!isAndroidShell && !desktopBridgeReady && expressSession && (
               <form onSubmit={handleManualCodeSubmit} className="pt-2 border-t border-white/5 space-y-2">
                 <div className="flex items-center justify-between text-[11px] text-zinc-400">
                   <span className="flex items-center gap-1">

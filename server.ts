@@ -470,7 +470,9 @@ async function createServer() {
     const provider = new GoogleAuthProvider();
     provider.setCustomParameters({ prompt: 'select_account' });
 
-    const session = new URLSearchParams(window.location.search).get('session') || '';
+    const searchParams = new URLSearchParams(window.location.search);
+    const session = searchParams.get('session') || '';
+    const isAndroid = searchParams.get('android') === '1';
     const btn = document.getElementById('signin-btn');
     const statusEl = document.getElementById('status');
 
@@ -490,6 +492,23 @@ async function createServer() {
           photoURL: user.photoURL
         }
       };
+
+      if (isAndroid) {
+        const deepLink =
+          'litem://auth?idToken=' + encodeURIComponent(idToken || '') +
+          '&accessToken=' + encodeURIComponent(accessToken || '') +
+          '&name=' + encodeURIComponent(user?.displayName || user?.email || '');
+        btn.style.display = 'none';
+        statusEl.innerHTML =
+          '<div style="margin-top:12px;">' +
+          '<div style="color:#10B981;font-weight:700;margin-bottom:10px;">✓ Google Sign-In complete!</div>' +
+          '<a href="' + deepLink + '" style="display:block;width:100%;padding:12px 16px;border-radius:12px;background:#10B981;color:#fff;font-weight:700;text-decoration:none;font-size:15px;">Return to LiteM App</a>' +
+          '</div>';
+        setTimeout(() => {
+          window.location.href = deepLink;
+        }, 180);
+        return;
+      }
 
       statusEl.textContent = 'Sending authorization to LiteM...';
       if (desktopCallback && session) {

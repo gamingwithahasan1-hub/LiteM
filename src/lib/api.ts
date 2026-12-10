@@ -1,10 +1,13 @@
 export const DEFAULT_ANDROID_SERVER_URL =
   'https://ais-pre-xyzguzisu4627ghqnwjxn6-829843555970.asia-southeast1.run.app';
+export const DEFAULT_DEV_SERVER_URL =
+  'https://ais-dev-xyzguzisu4627ghqnwjxn6-829843555970.asia-southeast1.run.app';
 
 const SERVER_URL_STORAGE_KEY = 'litem_server_url';
 
 export interface LiteMAndroidBridge {
   isNativeAudioSupported?: () => boolean;
+  openExternalUrl?: (url: string) => void;
   playTrack?: (
     url: string,
     title: string,

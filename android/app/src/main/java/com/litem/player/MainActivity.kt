@@ -6,6 +6,7 @@ import android.app.Activity
 import android.content.ComponentCallbacks2
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.webkit.JavascriptInterface
@@ -15,10 +16,13 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.webkit.WebViewAssetLoader
+import org.json.JSONObject
 
 class MainActivity : Activity(), MediaPlaybackService.PlaybackListener {
 
     private lateinit var webView: WebView
+    private var pendingAuthUri: Uri? = null
+    private var pageReady: Boolean = false
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -31,6 +35,7 @@ class MainActivity : Activity(), MediaPlaybackService.PlaybackListener {
         }
 
         MediaPlaybackService.listener = this
+        captureAuthIntent(intent)
 
         val assetLoader = WebViewAssetLoader.Builder()
             .addPathHandler("/") { path ->
@@ -69,6 +74,8 @@ class MainActivity : Activity(), MediaPlaybackService.PlaybackListener {
                 allowFileAccess = false
                 allowContentAccess = false
                 cacheMode = WebSettings.LOAD_DEFAULT
+                // Remove WebView "; wv" marker so Google Sign-In works cleanly when authorized
+                userAgentString = userAgentString.replace("; wv", "")
             }
 
             addJavascriptInterface(LiteMJsBridge(), "LiteMAndroid")
@@ -80,11 +87,71 @@ class MainActivity : Activity(), MediaPlaybackService.PlaybackListener {
                 ): WebResourceResponse? {
                     return assetLoader.shouldInterceptRequest(request.url)
                 }
+
+                override fun shouldOverrideUrlLoading(
+                    view: WebView,
+                    request: WebResourceRequest
+                ): Boolean {
+                    val uri = request.url
+                    if (uri.scheme == "litem" && uri.host == "auth") {
+                        deliverAuthUri(uri)
+                        return true
+                    }
+                    return false
+                }
+
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    super.onPageFinished(view, url)
+                    pageReady = true
+                    pendingAuthUri?.let {
+                        pendingAuthUri = null
+                        deliverAuthUri(it)
+                    }
+                }
             }
         }
 
         setContentView(webView)
         webView.loadUrl("https://appassets.androidplatform.net/index.html")
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        captureAuthIntent(intent)
+    }
+
+    private fun captureAuthIntent(intent: Intent?) {
+        val data = intent?.data ?: return
+        if (data.scheme == "litem" && data.host == "auth") {
+            if (pageReady && ::webView.isInitialized) {
+                deliverAuthUri(data)
+            } else {
+                pendingAuthUri = data
+            }
+        }
+    }
+
+    private fun deliverAuthUri(uri: Uri) {
+        val idToken = uri.getQueryParameter("idToken") ?: ""
+        val accessToken = uri.getQueryParameter("accessToken") ?: ""
+        val displayName = uri.getQueryParameter("name") ?: ""
+        if (idToken.isEmpty() && accessToken.isEmpty()) return
+
+        val jsonPayload = JSONObject().apply {
+            put("idToken", idToken)
+            put("accessToken", accessToken)
+            put("displayName", displayName)
+        }.toString()
+
+        runOnUiThread {
+            if (::webView.isInitialized) {
+                webView.evaluateJavascript(
+                    "window.__litemNativeBridge?.onAuthResult?.($jsonPayload)",
+                    null
+                )
+            }
+        }
     }
 
     private fun startServiceCommand(action: String, extras: Intent.() -> Unit = {}) {
@@ -162,6 +229,17 @@ class MainActivity : Activity(), MediaPlaybackService.PlaybackListener {
     inner class LiteMJsBridge {
         @JavascriptInterface
         fun isNativeAudioSupported(): Boolean = true
+
+        @JavascriptInterface
+        fun openExternalUrl(url: String) {
+            if (!(url.startsWith("https://") || url.startsWith("http://"))) return
+            runOnUiThread {
+                try {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                } catch (_: Throwable) {
+                }
+            }
+        }
 
         @JavascriptInterface
         fun playTrack(url: String, title: String, artist: String, album: String, artworkUrl: String) {
