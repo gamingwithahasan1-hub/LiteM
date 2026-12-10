@@ -1,4 +1,5 @@
 import {
+  getRedirectResult,
   GoogleAuthProvider,
   onAuthStateChanged,
   signInWithCredential,
@@ -324,6 +325,20 @@ export default function App() {
       }
     });
     return unsub;
+  }, []);
+
+  // Complete Firebase Auth redirect flow when fallback signInWithRedirect returns to app
+  useEffect(() => {
+    void getRedirectResult(auth)
+      .then((res) => {
+        if (res?.user) {
+          setDesktopAuthModalOpen(false);
+          setAuthError(null);
+        }
+      })
+      .catch((err) => {
+        console.warn('Redirect sign-in check notice:', err);
+      });
   }, []);
 
   // Complete Android native deep-link Google auth if returned from system browser

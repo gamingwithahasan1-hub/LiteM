@@ -1,16 +1,30 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
-import { GoogleAuthProvider, signInWithCredential, signInWithPopup } from 'firebase/auth';
+import {
+  GoogleAuthProvider,
+  signInWithCredential,
+  signInWithPopup,
+  signInWithRedirect,
+} from 'firebase/auth';
 import { auth, googleProvider } from '../lib/firebase';
 import {
   apiUrl,
-  DEFAULT_DEV_SERVER_URL,
   getAndroidBridge,
   getSavedServerUrl,
   isTauri,
   safeFetchJson,
 } from '../lib/api';
 import type { NativeAuthResult } from './AudioEngine';
-import { X, ExternalLink, KeyRound, Loader2, CheckCircle2, AlertCircle, UserCheck } from 'lucide-react';
+import {
+  X,
+  ExternalLink,
+  KeyRound,
+  Loader2,
+  CheckCircle2,
+  AlertCircle,
+  UserCheck,
+  Copy,
+  Check,
+} from 'lucide-react';
 
 interface DesktopAuthModalProps {
   isOpen: boolean;
@@ -41,6 +55,7 @@ function createDesktopSessionId(): string {
 export function DesktopAuthModal({ isOpen, onClose, onSuccess }: DesktopAuthModalProps) {
   const androidBridge = getAndroidBridge();
   const isAndroidShell = Boolean(androidBridge);
+  const customSavedServer = getSavedServerUrl();
 
   const [desktopBridgeReady, setDesktopBridgeReady] = useState(false);
   const [desktopSessionId, setDesktopSessionId] = useState<string>('');
@@ -50,6 +65,8 @@ export function DesktopAuthModal({ isOpen, onClose, onSuccess }: DesktopAuthModa
   const [waitingForBrowser, setWaitingForBrowser] = useState(false);
   const [statusText, setStatusText] = useState('Sign in to sync your library across devices');
   const [error, setError] = useState<string | null>(null);
+  const [needsDomainSetup, setNeedsDomainSetup] = useState(false);
+  const [copiedDomain, setCopiedDomain] = useState(false);
   const [successUser, setSuccessUser] = useState<string | null>(null);
   const [manualCode, setManualCode] = useState('');
   const [verifyingCode, setVerifyingCode] = useState(false);
@@ -78,6 +95,7 @@ export function DesktopAuthModal({ isOpen, onClose, onSuccess }: DesktopAuthModa
       completingRef.current = true;
       cleanupPolling();
       setWaitingForBrowser(false);
+      setNeedsDomainSetup(false);
       setStatusText('Connecting your Google account...');
       try {
         const credential = GoogleAuthProvider.credential(idToken || null, accessToken || null);
@@ -101,10 +119,9 @@ export function DesktopAuthModal({ isOpen, onClose, onSuccess }: DesktopAuthModa
     [cleanupPolling, onClose, onSuccess]
   );
 
-  const launchAndroidBrowserAuth = useCallback(() => {
-    const base =
-      getSavedServerUrl() || import.meta.env.VITE_API_BASE_URL?.trim() || DEFAULT_DEV_SERVER_URL;
-    const authUrl = `${base.replace(/\/+$/, '')}/desktop-login?android=1`;
+  const launchCustomServerBrowserAuth = useCallback(() => {
+    if (!customSavedServer) return;
+    const authUrl = `${customSavedServer.replace(/\/+$/, '')}/desktop-login?android=1`;
     setWaitingForBrowser(true);
     setError(null);
     setStatusText('Finish Google Sign-In in Chrome — tap "Return to LiteM App" when done.');
@@ -115,10 +132,10 @@ export function DesktopAuthModal({ isOpen, onClose, onSuccess }: DesktopAuthModa
       try {
         window.open(authUrl, '_blank', 'noopener,noreferrer');
       } catch {
-        setError('Could not open browser. Add appassets.androidplatform.net in Firebase Auth Settings.');
+        setError(`Open this URL in Chrome: ${authUrl}`);
       }
     }
-  }, [androidBridge]);
+  }, [androidBridge, customSavedServer]);
 
   const launchExternalBrowserBridge = useCallback(
     async (sid: string) => {
@@ -163,9 +180,20 @@ export function DesktopAuthModal({ isOpen, onClose, onSuccess }: DesktopAuthModa
     }
   }, []);
 
+  const handleCopyDomain = async (domain: string) => {
+    try {
+      await navigator.clipboard.writeText(domain);
+      setCopiedDomain(true);
+      window.setTimeout(() => setCopiedDomain(false), 1800);
+    } catch {
+      // Ignore clipboard failures
+    }
+  };
+
   const handleDirectSignIn = async () => {
     setBusyDirect(true);
     setError(null);
+    setNeedsDomainSetup(false);
     setStatusText('Opening Google Sign-In...');
     try {
       const cred = await signInWithPopup(auth, googleProvider);
@@ -181,14 +209,19 @@ export function DesktopAuthModal({ isOpen, onClose, onSuccess }: DesktopAuthModa
       const lowerMsg = msg.toLowerCase();
 
       if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
-        setStatusText('Sign-in cancelled. You can retry or use Browser Sign-In below.');
+        setStatusText('Sign-in cancelled. Tap below to try again.');
       } else if (isAndroidShell) {
-        if (androidBridge?.openExternalUrl) {
-          launchAndroidBrowserAuth();
-        } else {
+        if (code === 'auth/unauthorized-domain' || lowerMsg.includes('unauthorized-domain')) {
+          setNeedsDomainSetup(true);
           setError(
-            'Add appassets.androidplatform.net to Firebase Auth -> Authorized domains, or update the APK for one-tap Chrome login.'
+            'Add appassets.androidplatform.net to Firebase Authentication → Settings → Authorized domains, then tap Sign in with Google again.'
           );
+        } else if (code === 'auth/popup-blocked' || lowerMsg.includes('popup')) {
+          setStatusText('Redirecting to Google Sign-In...');
+          await signInWithRedirect(auth, googleProvider);
+          return;
+        } else {
+          setError(msg || 'Google sign-in could not be completed.');
         }
       } else if (
         desktopBridgeReady &&
@@ -219,6 +252,7 @@ export function DesktopAuthModal({ isOpen, onClose, onSuccess }: DesktopAuthModa
     completingRef.current = false;
     setLoading(true);
     setError(null);
+    setNeedsDomainSetup(false);
     setSuccessUser(null);
     setWaitingForBrowser(false);
     setExpressSession(null);
@@ -232,15 +266,11 @@ export function DesktopAuthModal({ isOpen, onClose, onSuccess }: DesktopAuthModa
       return;
     }
 
-    // 0b. In Android APK shell, skip desktop localhost bridge and Express relay probe if offline
+    // 0b. In Android APK shell, use native in-app WebView sign-in (no 403 ais-dev redirect)
     if (isAndroidShell) {
       setDesktopBridgeReady(false);
       setLoading(false);
-      setStatusText(
-        androidBridge?.openExternalUrl
-          ? 'Sign in directly or via your phone Chrome browser'
-          : 'Tap Sign in with Google below (or continue without signing in)'
-      );
+      setStatusText('Tap Sign in with Google below (or continue without signing in)');
       return;
     }
 
@@ -318,13 +348,7 @@ export function DesktopAuthModal({ isOpen, onClose, onSuccess }: DesktopAuthModa
 
     setLoading(false);
     setStatusText('Ready for Google sign-in');
-  }, [
-    androidBridge?.openExternalUrl,
-    cleanupPolling,
-    completeAuthWithTokens,
-    isAndroidShell,
-    openExpressRelayWindow,
-  ]);
+  }, [cleanupPolling, completeAuthWithTokens, isAndroidShell, openExpressRelayWindow]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -361,6 +385,7 @@ export function DesktopAuthModal({ isOpen, onClose, onSuccess }: DesktopAuthModa
       setExpressSession(null);
       setDesktopSessionId('');
       setWaitingForBrowser(false);
+      setNeedsDomainSetup(false);
       setError(null);
       setSuccessUser(null);
       setManualCode('');
@@ -441,9 +466,37 @@ export function DesktopAuthModal({ isOpen, onClose, onSuccess }: DesktopAuthModa
         ) : (
           <div className="space-y-4">
             {error && (
-              <div className="flex items-start gap-2.5 p-3 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-300 text-xs">
-                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-400" />
-                <span>{error}</span>
+              <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-200 text-xs space-y-2">
+                <div className="flex items-start gap-2.5">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-400" />
+                  <span>{error}</span>
+                </div>
+                {needsDomainSetup && (
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyDomain('appassets.androidplatform.net')}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/15 text-white text-[11px] font-medium"
+                    >
+                      {copiedDomain ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                      <span>{copiedDomain ? 'Copied domain' : 'Copy appassets.androidplatform.net'}</span>
+                    </button>
+                    {androidBridge?.openExternalUrl && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          androidBridge.openExternalUrl?.(
+                            'https://console.firebase.google.com/project/kempt-grammar-x8gvj/authentication/settings'
+                          )
+                        }
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-medium"
+                      >
+                        <ExternalLink className="w-3 h-3" />
+                        <span>Open Firebase Settings</span>
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
             )}
 
@@ -494,14 +547,14 @@ export function DesktopAuthModal({ isOpen, onClose, onSuccess }: DesktopAuthModa
                 Sign in with Google
               </button>
 
-              {isAndroidShell && androidBridge?.openExternalUrl && (
+              {isAndroidShell && customSavedServer && (
                 <button
                   type="button"
-                  onClick={launchAndroidBrowserAuth}
+                  onClick={launchCustomServerBrowserAuth}
                   className="w-full flex items-center justify-center gap-2 py-2 px-3 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 hover:text-white font-medium text-[11px] transition"
                 >
                   <ExternalLink className="w-3.5 h-3.5 text-rose-400" />
-                  Use Phone Browser (Auto-Returns to App)
+                  Use Custom Server Browser
                 </button>
               )}
 

@@ -3,13 +3,18 @@ package com.litem.player
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.Dialog
 import android.content.ComponentCallbacks2
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Message
+import android.view.ViewGroup
+import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -23,6 +28,12 @@ class MainActivity : Activity(), MediaPlaybackService.PlaybackListener {
     private lateinit var webView: WebView
     private var pendingAuthUri: Uri? = null
     private var pageReady: Boolean = false
+    private var authPopupDialog: Dialog? = null
+
+    companion object {
+        private const val CHROME_MOBILE_UA =
+            "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+    }
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -61,6 +72,8 @@ class MainActivity : Activity(), MediaPlaybackService.PlaybackListener {
             }
             .build()
 
+        CookieManager.getInstance().setAcceptCookie(true)
+
         webView = WebView(this).apply {
             setBackgroundColor(0xFF000000.toInt())
             settings.apply {
@@ -68,16 +81,18 @@ class MainActivity : Activity(), MediaPlaybackService.PlaybackListener {
                 domStorageEnabled = true
                 mediaPlaybackRequiresUserGesture = false
                 mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                setSupportMultipleWindows(true)
+                javaScriptCanOpenWindowsAutomatically = true
                 setSupportZoom(false)
                 builtInZoomControls = false
                 displayZoomControls = false
                 allowFileAccess = false
                 allowContentAccess = false
                 cacheMode = WebSettings.LOAD_DEFAULT
-                // Remove WebView "; wv" marker so Google Sign-In works cleanly when authorized
-                userAgentString = userAgentString.replace("; wv", "")
+                userAgentString = CHROME_MOBILE_UA
             }
 
+            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
             addJavascriptInterface(LiteMJsBridge(), "LiteMAndroid")
 
             webViewClient = object : WebViewClient() {
@@ -107,6 +122,84 @@ class MainActivity : Activity(), MediaPlaybackService.PlaybackListener {
                         pendingAuthUri = null
                         deliverAuthUri(it)
                     }
+                }
+            }
+
+            webChromeClient = object : WebChromeClient() {
+                override fun onCreateWindow(
+                    view: WebView?,
+                    isDialog: Boolean,
+                    isUserGesture: Boolean,
+                    resultMsg: Message?
+                ): Boolean {
+                    val popupWebView = WebView(this@MainActivity).apply {
+                        settings.javaScriptEnabled = true
+                        settings.domStorageEnabled = true
+                        settings.setSupportMultipleWindows(false)
+                        settings.javaScriptCanOpenWindowsAutomatically = true
+                        settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                        settings.userAgentString = CHROME_MOBILE_UA
+                        layoutParams = ViewGroup.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT
+                        )
+                    }
+                    CookieManager.getInstance().setAcceptThirdPartyCookies(popupWebView, true)
+
+                    val dialog = Dialog(
+                        this@MainActivity,
+                        android.R.style.Theme_DeviceDefault_NoActionBar
+                    ).apply {
+                        setContentView(popupWebView)
+                        setCancelable(true)
+                        setOnDismissListener {
+                            if (authPopupDialog === this) {
+                                authPopupDialog = null
+                            }
+                            popupWebView.destroy()
+                        }
+                    }
+
+                    popupWebView.webViewClient = object : WebViewClient() {
+                        override fun shouldInterceptRequest(
+                            v: WebView,
+                            request: WebResourceRequest
+                        ): WebResourceResponse? {
+                            return assetLoader.shouldInterceptRequest(request.url)
+                        }
+
+                        override fun shouldOverrideUrlLoading(
+                            v: WebView,
+                            request: WebResourceRequest
+                        ): Boolean {
+                            val uri = request.url
+                            if (uri.scheme == "litem" && uri.host == "auth") {
+                                deliverAuthUri(uri)
+                                dialog.dismiss()
+                                return true
+                            }
+                            return false
+                        }
+                    }
+
+                    popupWebView.webChromeClient = object : WebChromeClient() {
+                        override fun onCloseWindow(window: WebView?) {
+                            dialog.dismiss()
+                        }
+                    }
+
+                    authPopupDialog?.dismiss()
+                    authPopupDialog = dialog
+                    dialog.show()
+
+                    val transport = resultMsg?.obj as? WebView.WebViewTransport
+                    if (transport != null) {
+                        transport.webView = popupWebView
+                        resultMsg.sendToTarget()
+                        return true
+                    }
+                    dialog.dismiss()
+                    return false
                 }
             }
         }
@@ -217,6 +310,8 @@ class MainActivity : Activity(), MediaPlaybackService.PlaybackListener {
     }
 
     override fun onDestroy() {
+        authPopupDialog?.dismiss()
+        authPopupDialog = null
         if (MediaPlaybackService.listener === this) {
             MediaPlaybackService.listener = null
         }
