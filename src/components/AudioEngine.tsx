@@ -1,5 +1,12 @@
 import { useEffect, useImperativeHandle, useRef, forwardRef } from 'react';
-import { apiUrl, getAndroidBridge, getSavedServerUrl, isTauri, safeFetchJson } from '../lib/api';
+import {
+  apiUrl,
+  getAndroidBridge,
+  getApiBaseUrl,
+  getSavedServerUrl,
+  isTauri,
+  safeFetchJson,
+} from '../lib/api';
 import { getInstantSongColorHex, resolveCoverPalette, rgbToHex } from '../lib/coverColor';
 import type { AudioQuality, MusicTrack } from '../types/music';
 
@@ -16,6 +23,7 @@ export interface AudioEngineHandle {
 
 interface AudioEngineProps {
   track: MusicTrack | null;
+  queue?: MusicTrack[];
   quality: AudioQuality;
   volume: number;
   isPlaying: boolean;
@@ -24,6 +32,7 @@ interface AudioEngineProps {
   onEnded: () => void;
   onNext: () => void;
   onPrev: () => void;
+  onSyncNativeTrack?: (videoId: string, playing: boolean, currentSec: number, durationSec: number) => void;
   onStatusMessage: (msg: string | null) => void;
 }
 
@@ -56,6 +65,9 @@ interface NativeCallbacks {
   onNext: () => void;
   onPrev: () => void;
   onError: () => void;
+  onFallbackEmbed?: (videoId: string) => void;
+  onNativeTrackChanged?: (videoId: string, playing: boolean, durationSec: number) => void;
+  onSyncSnapshot?: (videoId: string, playing: boolean, currentSec: number, durationSec: number) => void;
   onExternalPlayPause?: (playing: boolean) => void;
   onExternalSeek?: (seconds: number) => void;
   onExternalStop?: () => void;
@@ -118,6 +130,7 @@ export const AudioEngine = forwardRef<AudioEngineHandle, AudioEngineProps>(
   function AudioEngine(
     {
       track,
+      queue = [],
       quality,
       volume,
       isPlaying,
@@ -126,6 +139,7 @@ export const AudioEngine = forwardRef<AudioEngineHandle, AudioEngineProps>(
       onEnded,
       onNext,
       onPrev,
+      onSyncNativeTrack,
       onStatusMessage,
     },
     ref
@@ -143,11 +157,14 @@ export const AudioEngine = forwardRef<AudioEngineHandle, AudioEngineProps>(
     });
     const volumeRef = useRef(volume);
     const isPlayingRef = useRef(isPlaying);
+    const qualityRef = useRef(quality);
     const lastPositionReportTsRef = useRef(0);
     const lastExternalSyncTsRef = useRef(0);
     const userPausedRef = useRef(false);
     const autoResumeCountRef = useRef(0);
     const trackColorHexRef = useRef<string>('#6366f1');
+    const alreadyPlayingNativeIdRef = useRef<string | null>(null);
+    const startEmbedFallbackRef = useRef<((targetTrack: MusicTrack) => Promise<void>) | null>(null);
 
     const audioCtxRef = useRef<AudioContext | null>(null);
     const analyserRef = useRef<AnalyserNode | null>(null);
@@ -160,6 +177,7 @@ export const AudioEngine = forwardRef<AudioEngineHandle, AudioEngineProps>(
       onEnded,
       onNext,
       onPrev,
+      onSyncNativeTrack,
       onStatusMessage,
     });
 
@@ -169,11 +187,27 @@ export const AudioEngine = forwardRef<AudioEngineHandle, AudioEngineProps>(
       onEnded,
       onNext,
       onPrev,
+      onSyncNativeTrack,
       onStatusMessage,
     };
     latestTrackRef.current = track;
     volumeRef.current = volume;
     isPlayingRef.current = isPlaying;
+    qualityRef.current = quality;
+
+    const destroyYtPlayer = () => {
+      if (ytPlayerRef.current) {
+        try {
+          ytPlayerRef.current.destroy();
+        } catch {
+          // Ignore
+        }
+        ytPlayerRef.current = null;
+      }
+      if (ytHostRef.current) {
+        ytHostRef.current.innerHTML = '';
+      }
+    };
 
     const syncAndroidExternal = (
       playing: boolean,
@@ -369,6 +403,32 @@ export const AudioEngine = forwardRef<AudioEngineHandle, AudioEngineProps>(
           callbacksRef.current.onStatusMessage('Playback error — skipping to next.');
           callbacksRef.current.onEnded();
         },
+        onFallbackEmbed: (videoId: string) => {
+          const active = latestTrackRef.current;
+          if (!active || active.videoId !== videoId) return;
+          void startEmbedFallbackRef.current?.(active);
+        },
+        onNativeTrackChanged: (videoId: string, playing: boolean, durationSec: number) => {
+          if (!videoId) return;
+          if (latestTrackRef.current?.videoId !== videoId) {
+            alreadyPlayingNativeIdRef.current = videoId;
+            latestTrackIdRef.current = videoId;
+          }
+          callbacksRef.current.onSyncNativeTrack?.(videoId, playing, 0, durationSec);
+        },
+        onSyncSnapshot: (
+          videoId: string,
+          playing: boolean,
+          currentSec: number,
+          durationSec: number
+        ) => {
+          if (!videoId) return;
+          if (latestTrackRef.current?.videoId !== videoId) {
+            alreadyPlayingNativeIdRef.current = videoId;
+            latestTrackIdRef.current = videoId;
+          }
+          callbacksRef.current.onSyncNativeTrack?.(videoId, playing, currentSec, durationSec);
+        },
         onExternalPlayPause: (playing: boolean) => {
           if (playing) {
             userPausedRef.current = false;
@@ -528,13 +588,54 @@ export const AudioEngine = forwardRef<AudioEngineHandle, AudioEngineProps>(
       return () => window.clearInterval(timer);
     }, [isPlaying, track?.durationSec]);
 
+    // Keep Android :audio service queue synced so background skip/auto-next runs with zero WebView wakeups
+    useEffect(() => {
+      const bridge = getAndroidBridge();
+      if (!bridge?.setNativeQueue) return;
+      const combined: MusicTrack[] = [];
+      const seen = new Set<string>();
+      const push = (t: MusicTrack | null | undefined) => {
+        if (!t?.videoId || seen.has(t.videoId)) return;
+        seen.add(t.videoId);
+        combined.push(t);
+      };
+      push(track);
+      for (const item of queue) {
+        push(item);
+        if (combined.length >= 25) break;
+      }
+      try {
+        const payload = combined.map((t) => ({
+          videoId: t.videoId,
+          title: t.title,
+          artist: t.artist,
+          album: t.album || 'LiteM',
+          thumbnail: t.thumbnail || '',
+          accentColorHex: getInstantSongColorHex(t.thumbnail, t.videoId),
+          durationSec: t.durationSec || 0,
+        }));
+        bridge.setNativeQueue(JSON.stringify(payload));
+      } catch {
+        // Ignore serialization failure
+      }
+    }, [track, queue]);
+
     // Load new track cleanly
     useEffect(() => {
       if (!track) {
         latestTrackIdRef.current = null;
+        alreadyPlayingNativeIdRef.current = null;
         getAndroidBridge()?.stop?.();
         audioRef.current?.pause();
-        ytPlayerRef.current?.pauseVideo();
+        destroyYtPlayer();
+        return;
+      }
+
+      if (alreadyPlayingNativeIdRef.current === track.videoId) {
+        alreadyPlayingNativeIdRef.current = null;
+        modeRef.current = 'native';
+        latestTrackIdRef.current = track.videoId;
+        trackColorHexRef.current = getInstantSongColorHex(track.thumbnail, track.videoId);
         return;
       }
 
@@ -548,7 +649,9 @@ export const AudioEngine = forwardRef<AudioEngineHandle, AudioEngineProps>(
         const resolvedHex = rgbToHex(palette.primary);
         if (resolvedHex !== trackColorHexRef.current) {
           trackColorHexRef.current = resolvedHex;
-          if (modeRef.current === 'embed') {
+          if (modeRef.current === 'native') {
+            getAndroidBridge()?.updateNativeAppearance?.(resolvedHex);
+          } else if (modeRef.current === 'embed') {
             const cur = ytPlayerRef.current?.getCurrentTime?.() || 0;
             const dur = ytPlayerRef.current?.getDuration?.() || track.durationSec || 0;
             syncAndroidExternal(isPlayingRef.current, cur, dur, true);
@@ -563,73 +666,13 @@ export const AudioEngine = forwardRef<AudioEngineHandle, AudioEngineProps>(
         }
       });
 
-      async function loadStream() {
-        if (!track) return;
-        let streamInfo: { mode: 'audio' | 'embed'; audioUrl?: string } = { mode: 'embed' };
-        const shouldProbeServer =
-          !isTauri() || Boolean(getSavedServerUrl()) || Boolean(import.meta.env.VITE_API_BASE_URL?.trim());
-        if (shouldProbeServer) {
-          const { ok, data } = await safeFetchJson<{ mode: 'audio' | 'embed'; audioUrl?: string }>(
-            apiUrl(
-              `/api/music/stream/${encodeURIComponent(track.videoId)}?quality=${quality === 'eco' ? 'eco' : 'best'}`
-            ),
-            { timeoutMs: 2500 }
-          );
-          if (ok && data && (data.mode === 'audio' || data.mode === 'embed')) {
-            streamInfo = data;
-          }
-        }
-
-        if (cancelled || latestTrackIdRef.current !== track.videoId) return;
-
-        const androidBridge = getAndroidBridge();
-        if (
-          streamInfo.mode === 'audio' &&
-          streamInfo.audioUrl &&
-          androidBridge?.isNativeAudioSupported?.() &&
-          androidBridge.playTrack
-        ) {
-          modeRef.current = 'native';
-          ytPlayerRef.current?.pauseVideo();
-          if (audioRef.current) {
-            audioRef.current.pause();
-            audioRef.current.removeAttribute('src');
-          }
-          const absoluteStreamUrl = apiUrl(streamInfo.audioUrl);
-          androidBridge.setVolume?.(volumeRef.current);
-          androidBridge.playTrack(
-            absoluteStreamUrl,
-            track.title,
-            track.artist,
-            track.album || 'LiteM',
-            track.thumbnail || '',
-            trackColorHexRef.current || '#6366f1'
-          );
-          return;
-        }
-
-        if (streamInfo.mode === 'audio' && streamInfo.audioUrl && audioRef.current) {
-          modeRef.current = 'audio';
-          ytPlayerRef.current?.pauseVideo();
-          const el = audioRef.current;
-          el.src = apiUrl(streamInfo.audioUrl);
-          el.volume = volumeRef.current / 100;
-          try {
-            resumeAudioContextIfNeeded();
-            await el.play();
-            callbacksRef.current.onPlayStateChange(true);
-          } catch {
-            callbacksRef.current.onPlayStateChange(false);
-          }
-          return;
-        }
-
-        // Low-overhead offscreen audio-only iframe playback
+      const startEmbedFallback = async (targetTrack: MusicTrack) => {
+        if (cancelled || latestTrackIdRef.current !== targetTrack.videoId) return;
         modeRef.current = 'embed';
         userPausedRef.current = false;
         autoResumeCountRef.current = 0;
         embedProgressRef.current = {
-          videoId: track.videoId,
+          videoId: targetTrack.videoId,
           lastTime: 0,
           retries: 0,
         };
@@ -637,18 +680,17 @@ export const AudioEngine = forwardRef<AudioEngineHandle, AudioEngineProps>(
           audioRef.current.pause();
           audioRef.current.removeAttribute('src');
         }
-        // Keep Android foreground playback service + wake lock active immediately during track transitions
-        syncAndroidExternal(true, 0, track.durationSec || 0, true);
+        syncAndroidExternal(true, 0, targetTrack.durationSec || 0, true);
 
         await ensureYouTubeIframeApi();
-        if (cancelled || latestTrackIdRef.current !== track.videoId || !ytHostRef.current) return;
+        if (cancelled || latestTrackIdRef.current !== targetTrack.videoId || !ytHostRef.current) return;
 
-        const suggestedQuality = quality === 'eco' ? 'small' : 'medium';
+        const suggestedQuality = qualityRef.current === 'eco' ? 'small' : 'medium';
 
         if (ytPlayerRef.current) {
           ytPlayerRef.current.setVolume(volumeRef.current);
           ytPlayerRef.current.loadVideoById({
-            videoId: track.videoId,
+            videoId: targetTrack.videoId,
             startSeconds: 0,
             suggestedQuality,
           });
@@ -668,7 +710,7 @@ export const AudioEngine = forwardRef<AudioEngineHandle, AudioEngineProps>(
         ytPlayerRef.current = new window.YT!.Player(mountNode, {
           height: '200',
           width: '200',
-          videoId: track.videoId,
+          videoId: targetTrack.videoId,
           host: 'https://www.youtube.com',
           playerVars: {
             autoplay: 1,
@@ -686,7 +728,7 @@ export const AudioEngine = forwardRef<AudioEngineHandle, AudioEngineProps>(
             onReady: (event) => {
               event.target.setVolume(volumeRef.current);
               const latest = latestTrackRef.current;
-              if (latest && latest.videoId !== track.videoId) {
+              if (latest && latest.videoId !== targetTrack.videoId) {
                 event.target.loadVideoById({
                   videoId: latest.videoId,
                   startSeconds: 0,
@@ -730,7 +772,6 @@ export const AudioEngine = forwardRef<AudioEngineHandle, AudioEngineProps>(
                 const cur = event.target.getCurrentTime() || 0;
                 const dur = event.target.getDuration() || activeTrack?.durationSec || 0;
 
-                // If Android OEM background transition paused WebView without user request, resume once cleanly
                 if (
                   getAndroidBridge() &&
                   !userPausedRef.current &&
@@ -760,7 +801,6 @@ export const AudioEngine = forwardRef<AudioEngineHandle, AudioEngineProps>(
                 const cur = event.target.getCurrentTime() || prog.lastTime || 0;
                 const expectedDur = event.target.getDuration() || activeTrack?.durationSec || 0;
 
-                // Guard against premature ~59s embed drop on full-length songs: recover once from timestamp
                 if (
                   activeTrack &&
                   prog.videoId === activeTrack.videoId &&
@@ -773,7 +813,7 @@ export const AudioEngine = forwardRef<AudioEngineHandle, AudioEngineProps>(
                   event.target.loadVideoById({
                     videoId: activeTrack.videoId,
                     startSeconds: Math.floor(cur),
-                    suggestedQuality: quality === 'eco' ? 'small' : 'medium',
+                    suggestedQuality: qualityRef.current === 'eco' ? 'small' : 'medium',
                   });
                   return;
                 }
@@ -788,7 +828,6 @@ export const AudioEngine = forwardRef<AudioEngineHandle, AudioEngineProps>(
               const prog = embedProgressRef.current;
               const isPermanentEmbedBlock = errCode === 100 || errCode === 101 || errCode === 150;
 
-              // If playback already started and hit a transient chunk/network drop (e.g. ~59s), retry once from last position
               if (
                 !isPermanentEmbedBlock &&
                 activeTrack &&
@@ -801,7 +840,7 @@ export const AudioEngine = forwardRef<AudioEngineHandle, AudioEngineProps>(
                 event.target.loadVideoById({
                   videoId: activeTrack.videoId,
                   startSeconds: Math.floor(prog.lastTime),
-                  suggestedQuality: quality === 'eco' ? 'small' : 'medium',
+                  suggestedQuality: qualityRef.current === 'eco' ? 'small' : 'medium',
                 });
                 return;
               }
@@ -813,6 +852,97 @@ export const AudioEngine = forwardRef<AudioEngineHandle, AudioEngineProps>(
             },
           },
         });
+      };
+
+      startEmbedFallbackRef.current = startEmbedFallback;
+
+      async function loadStream() {
+        if (!track) return;
+
+        // 1) On Android APK, resolve & play direct audio-only AAC inside isolated :audio service first (saves ~250MB WebView RAM)
+        const androidBridge = getAndroidBridge();
+        if (androidBridge?.isNativeAudioSupported?.() && androidBridge.playNativeTrack) {
+          modeRef.current = 'native';
+          userPausedRef.current = false;
+          destroyYtPlayer();
+          if (audioRef.current) {
+            audioRef.current.pause();
+            audioRef.current.removeAttribute('src');
+          }
+          androidBridge.setVolume?.(volumeRef.current);
+          androidBridge.playNativeTrack(
+            track.videoId,
+            quality === 'eco' ? 'eco' : 'best',
+            getApiBaseUrl(),
+            track.title,
+            track.artist,
+            track.album || 'LiteM',
+            track.thumbnail || '',
+            trackColorHexRef.current || '#6366f1',
+            track.durationSec || 0
+          );
+          return;
+        }
+
+        let streamInfo: { mode: 'audio' | 'embed'; audioUrl?: string } = { mode: 'embed' };
+        const shouldProbeServer =
+          !isTauri() || Boolean(getSavedServerUrl()) || Boolean(import.meta.env.VITE_API_BASE_URL?.trim());
+        if (shouldProbeServer) {
+          const { ok, data } = await safeFetchJson<{ mode: 'audio' | 'embed'; audioUrl?: string }>(
+            apiUrl(
+              `/api/music/stream/${encodeURIComponent(track.videoId)}?quality=${quality === 'eco' ? 'eco' : 'best'}`
+            ),
+            { timeoutMs: 2500 }
+          );
+          if (ok && data && (data.mode === 'audio' || data.mode === 'embed')) {
+            streamInfo = data;
+          }
+        }
+
+        if (cancelled || latestTrackIdRef.current !== track.videoId) return;
+
+        if (
+          streamInfo.mode === 'audio' &&
+          streamInfo.audioUrl &&
+          androidBridge?.isNativeAudioSupported?.() &&
+          androidBridge.playTrack
+        ) {
+          modeRef.current = 'native';
+          destroyYtPlayer();
+          if (audioRef.current) {
+            audioRef.current.pause();
+            audioRef.current.removeAttribute('src');
+          }
+          const absoluteStreamUrl = apiUrl(streamInfo.audioUrl);
+          androidBridge.setVolume?.(volumeRef.current);
+          androidBridge.playTrack(
+            absoluteStreamUrl,
+            track.title,
+            track.artist,
+            track.album || 'LiteM',
+            track.thumbnail || '',
+            trackColorHexRef.current || '#6366f1'
+          );
+          return;
+        }
+
+        if (streamInfo.mode === 'audio' && streamInfo.audioUrl && audioRef.current) {
+          modeRef.current = 'audio';
+          destroyYtPlayer();
+          const el = audioRef.current;
+          el.src = apiUrl(streamInfo.audioUrl);
+          el.volume = volumeRef.current / 100;
+          try {
+            resumeAudioContextIfNeeded();
+            await el.play();
+            callbacksRef.current.onPlayStateChange(true);
+          } catch {
+            callbacksRef.current.onPlayStateChange(false);
+          }
+          return;
+        }
+
+        await startEmbedFallback(track);
       }
 
       void loadStream();
@@ -825,7 +955,6 @@ export const AudioEngine = forwardRef<AudioEngineHandle, AudioEngineProps>(
     useEffect(() => {
       return () => {
         try {
-          getAndroidBridge()?.stop?.();
           ytPlayerRef.current?.destroy();
         } catch {
           // Ignore

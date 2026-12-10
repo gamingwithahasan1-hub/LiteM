@@ -1420,6 +1420,7 @@ export default function App() {
       <AudioEngine
         ref={engineRef}
         track={currentTrack}
+        queue={queue}
         quality={audioQuality}
         volume={effectiveVolume}
         isPlaying={isPlaying}
@@ -1428,6 +1429,27 @@ export default function App() {
         onEnded={() => advanceTrack(true)}
         onNext={() => advanceTrack(false)}
         onPrev={playPrev}
+        onSyncNativeTrack={(videoId, playing, curSec, durSec) => {
+          setIsPlaying(playing);
+          if (durSec > 0) setDuration(durSec);
+          if (curSec >= 0) setCurrentTime(curSec);
+          if (currentTrack?.videoId !== videoId) {
+            const match =
+              queue.find((t) => t.videoId === videoId) ||
+              likedTracks.find((t) => t.videoId === videoId) ||
+              miniSuggestedTracks.find((t) => t.videoId === videoId) ||
+              homeSections.flatMap((s) => s.tracks).find((t) => t.videoId === videoId) ||
+              recentlyPlayed.map(statToTrack).find((t) => t.videoId === videoId) ||
+              heavyRotation.map(statToTrack).find((t) => t.videoId === videoId);
+            if (match) {
+              setCurrentTrack(match);
+              const qIdx = queue.findIndex((t) => t.videoId === videoId);
+              if (qIdx >= 0) {
+                setQueue((prev) => prev.slice(qIdx + 1));
+              }
+            }
+          }
+        }}
         onStatusMessage={setPlayerNotice}
       />
 

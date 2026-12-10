@@ -24,12 +24,14 @@ import android.media.MediaMetadata
 import android.media.MediaPlayer
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
+import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import org.json.JSONArray
 import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
@@ -37,20 +39,23 @@ import java.util.concurrent.Executors
 
 class MediaPlaybackService : Service() {
 
-    interface PlaybackListener {
-        fun onTimeUpdate(currentSec: Double, durationSec: Double)
-        fun onPlayStateChanged(playing: Boolean)
-        fun onTrackEnded()
-        fun onNextRequested()
-        fun onPrevRequested()
-        fun onPlaybackError()
-        fun onExternalPlayPauseRequested(playing: Boolean)
-        fun onExternalSeekRequested(seconds: Double)
-        fun onExternalStopRequested()
-    }
+    private data class QueueTrack(
+        val videoId: String,
+        val title: String,
+        val artist: String,
+        val album: String,
+        val thumbnail: String,
+        val accentColorHex: String,
+        val durationSec: Double
+    )
 
     companion object {
         const val ACTION_PLAY_URL = "com.litem.player.ACTION_PLAY_URL"
+        const val ACTION_PLAY_NATIVE = "com.litem.player.ACTION_PLAY_NATIVE"
+        const val ACTION_SET_QUEUE = "com.litem.player.ACTION_SET_QUEUE"
+        const val ACTION_UPDATE_APPEARANCE = "com.litem.player.ACTION_UPDATE_APPEARANCE"
+        const val ACTION_SET_UI_VISIBLE = "com.litem.player.ACTION_SET_UI_VISIBLE"
+        const val ACTION_REQUEST_SYNC = "com.litem.player.ACTION_REQUEST_SYNC"
         const val ACTION_SYNC_EXTERNAL = "com.litem.player.ACTION_SYNC_EXTERNAL"
         const val ACTION_PAUSE = "com.litem.player.ACTION_PAUSE"
         const val ACTION_RESUME = "com.litem.player.ACTION_RESUME"
@@ -61,7 +66,27 @@ class MediaPlaybackService : Service() {
         const val ACTION_SET_VOLUME = "com.litem.player.ACTION_SET_VOLUME"
         const val ACTION_STOP = "com.litem.player.ACTION_STOP"
 
+        const val ACTION_PLAYER_EVENT = "com.litem.player.ACTION_PLAYER_EVENT"
+        const val EXTRA_EVENT_TYPE = "event_type"
+        const val EVENT_TIME = "time"
+        const val EVENT_PLAY_STATE = "state"
+        const val EVENT_ENDED = "ended"
+        const val EVENT_NEXT = "next"
+        const val EVENT_PREV = "prev"
+        const val EVENT_ERROR = "error"
+        const val EVENT_FALLBACK_EMBED = "fallback_embed"
+        const val EVENT_TRACK_CHANGED = "track_changed"
+        const val EVENT_SYNC_SNAPSHOT = "sync_snapshot"
+        const val EVENT_EXT_PLAY_PAUSE = "ext_play_pause"
+        const val EVENT_EXT_SEEK = "ext_seek"
+        const val EVENT_EXT_STOP = "ext_stop"
+
         const val EXTRA_URL = "url"
+        const val EXTRA_VIDEO_ID = "video_id"
+        const val EXTRA_QUALITY = "quality"
+        const val EXTRA_SERVER_URL = "server_url"
+        const val EXTRA_QUEUE_JSON = "queue_json"
+        const val EXTRA_UI_VISIBLE = "ui_visible"
         const val EXTRA_TITLE = "title"
         const val EXTRA_ARTIST = "artist"
         const val EXTRA_ALBUM = "album"
@@ -72,16 +97,12 @@ class MediaPlaybackService : Service() {
         const val EXTRA_DURATION_SEC = "duration_sec"
         const val EXTRA_ARTWORK_URL = "artwork_url"
         const val EXTRA_ACCENT_COLOR = "accent_color"
+        const val EXTRA_EXTERNAL_MODE = "external_mode"
+        const val EXTRA_AS_FOREGROUND = "as_foreground"
 
         private const val CHANNEL_ID = "litem_playback_channel"
         private const val NOTIF_ID = 4101
         private const val DEFAULT_ACCENT_COLOR = -10262799 // #6366F1
-
-        @Volatile
-        var listener: PlaybackListener? = null
-
-        @Volatile
-        var isServiceForeground: Boolean = false
     }
 
     private var player: MediaPlayer? = null
@@ -92,6 +113,9 @@ class MediaPlaybackService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
 
+    private var currentVideoId: String = ""
+    private var currentQuality: String = "eco"
+    private var currentServerUrl: String = ""
     private var currentTitle: String = "LiteM"
     private var currentArtist: String = "Ad-free music"
     private var currentAlbum: String = "LiteM"
@@ -102,13 +126,18 @@ class MediaPlaybackService : Service() {
     private var isPrepared: Boolean = false
     private var isPlaying: Boolean = false
     private var externalMode: Boolean = false
+    private var uiVisible: Boolean = true
     private var externalPositionMs: Long = 0L
     private var externalDurationMs: Long = -1L
     private var nativeDurationMs: Long = -1L
     private var isForeground: Boolean = false
+    private var nativeRequestSeq: Long = 0L
+
+    private val nativeQueue = mutableListOf<QueueTrack>()
 
     private val handler = Handler(Looper.getMainLooper())
     private val artworkExecutor = Executors.newSingleThreadExecutor()
+    private val streamExecutor = Executors.newSingleThreadExecutor()
     private val artworkCache = object : LinkedHashMap<String, Bitmap>(8, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Bitmap>?): Boolean {
             return size > 6
@@ -118,11 +147,14 @@ class MediaPlaybackService : Service() {
     private val progressRunnable = object : Runnable {
         override fun run() {
             val p = player
-            if (p != null && isPrepared && isPlaying) {
+            if (p != null && isPrepared && isPlaying && uiVisible && !externalMode) {
                 try {
                     val curSec = p.currentPosition / 1000.0
-                    val durSec = if (p.duration > 0) p.duration / 1000.0 else 0.0
-                    listener?.onTimeUpdate(curSec, durSec)
+                    val durSec = if (p.duration > 0) p.duration / 1000.0 else (nativeDurationMs.coerceAtLeast(0L) / 1000.0)
+                    emitEvent(EVENT_TIME) {
+                        putExtra(EXTRA_POSITION_SEC, curSec)
+                        putExtra(EXTRA_DURATION_SEC, durSec)
+                    }
                     updateSessionPlaybackState(true, p.currentPosition.toLong())
                 } catch (_: Throwable) {
                 }
@@ -178,6 +210,18 @@ class MediaPlaybackService : Service() {
         }
     }
 
+    private fun emitEvent(eventType: String, extras: Intent.() -> Unit = {}) {
+        try {
+            val intent = Intent(ACTION_PLAYER_EVENT).apply {
+                setPackage(packageName)
+                putExtra(EXTRA_EVENT_TYPE, eventType)
+                extras()
+            }
+            sendBroadcast(intent)
+        } catch (_: Throwable) {
+        }
+    }
+
     private fun initLocks() {
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LiteM:AudioWakeLock").apply {
@@ -222,11 +266,11 @@ class MediaPlaybackService : Service() {
                 }
 
                 override fun onSkipToNext() {
-                    listener?.onNextRequested()
+                    handleNextAction()
                 }
 
                 override fun onSkipToPrevious() {
-                    listener?.onPrevRequested()
+                    handlePrevAction()
                 }
 
                 override fun onSeekTo(pos: Long) {
@@ -242,10 +286,29 @@ class MediaPlaybackService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val asForeground = intent?.getBooleanExtra(EXTRA_AS_FOREGROUND, false) == true
+        if (asForeground && !isForeground && intent?.action != ACTION_STOP) {
+            refreshNotification(isPlaying, forceForeground = true)
+        }
+
         when (intent?.action) {
+            ACTION_PLAY_NATIVE -> {
+                externalMode = false
+                val videoId = intent.getStringExtra(EXTRA_VIDEO_ID) ?: ""
+                val quality = intent.getStringExtra(EXTRA_QUALITY) ?: "eco"
+                val serverUrl = intent.getStringExtra(EXTRA_SERVER_URL) ?: ""
+                val title = intent.getStringExtra(EXTRA_TITLE) ?: "LiteM"
+                val artist = intent.getStringExtra(EXTRA_ARTIST) ?: "LiteM"
+                val album = intent.getStringExtra(EXTRA_ALBUM) ?: "LiteM"
+                val artworkUrl = intent.getStringExtra(EXTRA_ARTWORK_URL) ?: ""
+                val accentHex = intent.getStringExtra(EXTRA_ACCENT_COLOR)
+                val durSec = intent.getDoubleExtra(EXTRA_DURATION_SEC, 0.0)
+                startNativeTrack(videoId, quality, serverUrl, title, artist, album, artworkUrl, accentHex, durSec)
+            }
             ACTION_PLAY_URL -> {
                 externalMode = false
                 val url = intent.getStringExtra(EXTRA_URL)
+                currentVideoId = intent.getStringExtra(EXTRA_VIDEO_ID) ?: ""
                 currentTitle = intent.getStringExtra(EXTRA_TITLE) ?: "LiteM"
                 currentArtist = intent.getStringExtra(EXTRA_ARTIST) ?: "LiteM"
                 currentAlbum = intent.getStringExtra(EXTRA_ALBUM) ?: "LiteM"
@@ -255,7 +318,51 @@ class MediaPlaybackService : Service() {
                 nativeDurationMs = -1L
                 applyArtworkAndColor(artworkUrl, accentColor)
                 if (!url.isNullOrBlank()) {
-                    playStreamUrl(url)
+                    playStreamUrl(url, null)
+                }
+            }
+            ACTION_SET_QUEUE -> {
+                val rawJson = intent.getStringExtra(EXTRA_QUEUE_JSON) ?: "[]"
+                updateNativeQueue(rawJson)
+            }
+            ACTION_UPDATE_APPEARANCE -> {
+                val parsed = parseAccentColor(intent.getStringExtra(EXTRA_ACCENT_COLOR))
+                if (parsed != currentAccentColor) {
+                    currentAccentColor = parsed
+                    if (isForeground) {
+                        refreshNotification(isPlaying, forceForeground = false)
+                    }
+                }
+            }
+            ACTION_SET_UI_VISIBLE -> {
+                uiVisible = intent.getBooleanExtra(EXTRA_UI_VISIBLE, true)
+                handler.removeCallbacks(progressRunnable)
+                if (uiVisible && isPrepared && isPlaying && !externalMode) {
+                    handler.post(progressRunnable)
+                }
+            }
+            ACTION_REQUEST_SYNC -> {
+                val curSec = if (!externalMode && isPrepared) {
+                    try {
+                        (player?.currentPosition ?: 0) / 1000.0
+                    } catch (_: Throwable) {
+                        0.0
+                    }
+                } else {
+                    externalPositionMs / 1000.0
+                }
+                val durSec = if (!externalMode) {
+                    val pDur = if (isPrepared) (player?.duration ?: 0) else 0
+                    if (pDur > 0) pDur / 1000.0 else (nativeDurationMs.coerceAtLeast(0L) / 1000.0)
+                } else {
+                    externalDurationMs.coerceAtLeast(0L) / 1000.0
+                }
+                emitEvent(EVENT_SYNC_SNAPSHOT) {
+                    putExtra(EXTRA_VIDEO_ID, currentVideoId)
+                    putExtra(EXTRA_PLAYING, isPlaying)
+                    putExtra(EXTRA_POSITION_SEC, curSec)
+                    putExtra(EXTRA_DURATION_SEC, durSec)
+                    putExtra(EXTRA_EXTERNAL_MODE, externalMode)
                 }
             }
             ACTION_SYNC_EXTERNAL -> {
@@ -272,8 +379,8 @@ class MediaPlaybackService : Service() {
             ACTION_PAUSE -> pausePlayback()
             ACTION_RESUME -> resumePlayback()
             ACTION_TOGGLE -> if (isPlaying) pausePlayback() else resumePlayback()
-            ACTION_NEXT -> listener?.onNextRequested()
-            ACTION_PREV -> listener?.onPrevRequested()
+            ACTION_NEXT -> handleNextAction()
+            ACTION_PREV -> handlePrevAction()
             ACTION_SEEK -> seekToSec(intent.getDoubleExtra(EXTRA_SEEK_SEC, 0.0))
             ACTION_SET_VOLUME -> {
                 val vol = intent.getIntExtra(EXTRA_VOLUME, 80).coerceIn(0, 100) / 100f
@@ -286,6 +393,230 @@ class MediaPlaybackService : Service() {
             ACTION_STOP -> stopPlayback()
         }
         return START_NOT_STICKY
+    }
+
+    private fun updateNativeQueue(rawJson: String) {
+        try {
+            val arr = JSONArray(rawJson)
+            nativeQueue.clear()
+            val limit = minOf(arr.length(), 30)
+            for (i in 0 until limit) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val vid = obj.optString("videoId", "").trim()
+                if (vid.isEmpty()) continue
+                nativeQueue.add(
+                    QueueTrack(
+                        videoId = vid,
+                        title = obj.optString("title", "LiteM"),
+                        artist = obj.optString("artist", "LiteM"),
+                        album = obj.optString("album", "LiteM"),
+                        thumbnail = obj.optString("thumbnail", ""),
+                        accentColorHex = obj.optString("accentColorHex", "#6366f1"),
+                        durationSec = obj.optDouble("durationSec", 0.0)
+                    )
+                )
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun startNativeTrack(
+        videoId: String,
+        quality: String,
+        serverUrl: String,
+        title: String,
+        artist: String,
+        album: String,
+        artworkUrl: String,
+        accentHex: String?,
+        durSec: Double
+    ) {
+        if (videoId.isBlank()) return
+        val reqId = ++nativeRequestSeq
+        externalMode = false
+        currentVideoId = videoId
+        currentQuality = quality
+        if (serverUrl.isNotBlank()) currentServerUrl = serverUrl
+        currentTitle = title
+        currentArtist = artist
+        currentAlbum = album
+        currentAccentColor = parseAccentColor(accentHex)
+        nativeDurationMs = if (durSec > 0) (durSec * 1000.0).toLong() else -1L
+        isPrepared = false
+        isPlaying = true
+
+        handler.removeCallbacks(progressRunnable)
+        try {
+            player?.reset()
+            player?.release()
+        } catch (_: Throwable) {
+        }
+        player = null
+
+        requestFocus()
+        acquireLocks()
+        applyArtworkAndColor(artworkUrl, currentAccentColor)
+        updateSessionMetadata(nativeDurationMs)
+        updateSessionPlaybackState(true, 0L)
+        refreshNotification(true, forceForeground = true)
+
+        streamExecutor.execute {
+            val resolved = NativeStreamResolver.resolve(videoId, quality, currentServerUrl)
+            handler.post {
+                if (reqId != nativeRequestSeq || externalMode || currentVideoId != videoId) {
+                    return@post
+                }
+                if (resolved != null) {
+                    if (resolved.durationSec > 0 && nativeDurationMs <= 0L) {
+                        nativeDurationMs = (resolved.durationSec * 1000.0).toLong()
+                        updateSessionMetadata(nativeDurationMs)
+                    }
+                    playStreamUrl(resolved.url, resolved.userAgent)
+                } else {
+                    handleNativePlaybackFailure(videoId)
+                }
+            }
+        }
+    }
+
+    private fun handleNativePlaybackFailure(failedVideoId: String) {
+        if (!uiVisible && nativeQueue.isNotEmpty()) {
+            val next = findAdjacentQueueTrack(failedVideoId, forward = true)
+            if (next != null && next.videoId != failedVideoId) {
+                emitEvent(EVENT_TRACK_CHANGED) {
+                    putExtra(EXTRA_VIDEO_ID, next.videoId)
+                    putExtra(EXTRA_PLAYING, true)
+                    putExtra(EXTRA_DURATION_SEC, next.durationSec)
+                }
+                startNativeTrack(
+                    next.videoId,
+                    currentQuality,
+                    currentServerUrl,
+                    next.title,
+                    next.artist,
+                    next.album,
+                    next.thumbnail,
+                    next.accentColorHex,
+                    next.durationSec
+                )
+                return
+            }
+        }
+        isPlaying = false
+        releaseLocks()
+        updateSessionPlaybackState(false, 0L)
+        refreshNotification(false, forceForeground = true)
+        emitEvent(EVENT_FALLBACK_EMBED) {
+            putExtra(EXTRA_VIDEO_ID, failedVideoId)
+        }
+    }
+
+    private fun findAdjacentQueueTrack(currentId: String, forward: Boolean): QueueTrack? {
+        if (nativeQueue.isEmpty()) return null
+        val idx = nativeQueue.indexOfFirst { it.videoId == currentId }
+        return if (forward) {
+            when {
+                idx >= 0 && idx + 1 < nativeQueue.size -> nativeQueue[idx + 1]
+                idx < 0 -> nativeQueue[0]
+                else -> null
+            }
+        } else {
+            when {
+                idx > 0 -> nativeQueue[idx - 1]
+                else -> null
+            }
+        }
+    }
+
+    private fun handleNextAction() {
+        if (!externalMode && !uiVisible) {
+            val next = findAdjacentQueueTrack(currentVideoId, forward = true)
+            if (next != null) {
+                emitEvent(EVENT_TRACK_CHANGED) {
+                    putExtra(EXTRA_VIDEO_ID, next.videoId)
+                    putExtra(EXTRA_PLAYING, true)
+                    putExtra(EXTRA_DURATION_SEC, next.durationSec)
+                }
+                startNativeTrack(
+                    next.videoId,
+                    currentQuality,
+                    currentServerUrl,
+                    next.title,
+                    next.artist,
+                    next.album,
+                    next.thumbnail,
+                    next.accentColorHex,
+                    next.durationSec
+                )
+                return
+            }
+        }
+        emitEvent(EVENT_NEXT)
+    }
+
+    private fun handlePrevAction() {
+        if (!externalMode && isPrepared) {
+            val curMs = try {
+                player?.currentPosition ?: 0
+            } catch (_: Throwable) {
+                0
+            }
+            if (curMs > 3500) {
+                seekToSec(0.0)
+                return
+            }
+        }
+        if (!externalMode && !uiVisible) {
+            val prev = findAdjacentQueueTrack(currentVideoId, forward = false)
+            if (prev != null) {
+                emitEvent(EVENT_TRACK_CHANGED) {
+                    putExtra(EXTRA_VIDEO_ID, prev.videoId)
+                    putExtra(EXTRA_PLAYING, true)
+                    putExtra(EXTRA_DURATION_SEC, prev.durationSec)
+                }
+                startNativeTrack(
+                    prev.videoId,
+                    currentQuality,
+                    currentServerUrl,
+                    prev.title,
+                    prev.artist,
+                    prev.album,
+                    prev.thumbnail,
+                    prev.accentColorHex,
+                    prev.durationSec
+                )
+                return
+            }
+        }
+        emitEvent(EVENT_PREV)
+    }
+
+    private fun handleNativeTrackEnded() {
+        if (!uiVisible) {
+            val next = findAdjacentQueueTrack(currentVideoId, forward = true)
+            if (next != null) {
+                emitEvent(EVENT_TRACK_CHANGED) {
+                    putExtra(EXTRA_VIDEO_ID, next.videoId)
+                    putExtra(EXTRA_PLAYING, true)
+                    putExtra(EXTRA_DURATION_SEC, next.durationSec)
+                }
+                startNativeTrack(
+                    next.videoId,
+                    currentQuality,
+                    currentServerUrl,
+                    next.title,
+                    next.artist,
+                    next.album,
+                    next.thumbnail,
+                    next.accentColorHex,
+                    next.durationSec
+                )
+                return
+            }
+        }
+        emitEvent(EVENT_ENDED) {
+            putExtra(EXTRA_VIDEO_ID, currentVideoId)
+        }
     }
 
     private fun parseAccentColor(hex: String?): Int {
@@ -412,6 +743,7 @@ class MediaPlaybackService : Service() {
         accentColorHex: String?
     ) {
         if (!externalMode) {
+            nativeRequestSeq++
             handler.removeCallbacks(progressRunnable)
             try {
                 player?.reset()
@@ -420,7 +752,6 @@ class MediaPlaybackService : Service() {
             }
             player = null
             isPrepared = false
-            // Release any prior native focus so WebView's audio session never conflicts.
             abandonFocus()
         }
 
@@ -501,13 +832,12 @@ class MediaPlaybackService : Service() {
         }
     }
 
-    private fun playStreamUrl(url: String) {
+    private fun playStreamUrl(url: String, userAgent: String?) {
         isPrepared = false
-        isPlaying = false
         handler.removeCallbacks(progressRunnable)
         requestFocus()
         acquireLocks()
-        updateSessionMetadata(-1L)
+        updateSessionMetadata(nativeDurationMs)
         refreshNotification(true, forceForeground = true)
 
         try {
@@ -516,6 +846,7 @@ class MediaPlaybackService : Service() {
         } catch (_: Throwable) {
         }
 
+        val activeVideoId = currentVideoId
         val mp = MediaPlayer().apply {
             setWakeMode(applicationContext, PowerManager.PARTIAL_WAKE_LOCK)
             setAudioAttributes(
@@ -529,37 +860,47 @@ class MediaPlaybackService : Service() {
                 this@MediaPlaybackService.isPrepared = true
                 this@MediaPlaybackService.isPlaying = true
                 readyPlayer.start()
-                val durMs = if (readyPlayer.duration > 0) readyPlayer.duration.toLong() else -1L
+                val durMs = if (readyPlayer.duration > 0) readyPlayer.duration.toLong() else nativeDurationMs
                 nativeDurationMs = durMs
                 updateSessionMetadata(durMs)
                 updateSessionPlaybackState(true, 0L)
                 refreshNotification(true, forceForeground = true)
-                listener?.onPlayStateChanged(true)
-                handler.post(progressRunnable)
+                emitEvent(EVENT_PLAY_STATE) {
+                    putExtra(EXTRA_PLAYING, true)
+                }
+                if (uiVisible) {
+                    handler.post(progressRunnable)
+                }
             }
             setOnCompletionListener {
                 this@MediaPlaybackService.isPlaying = false
                 handler.removeCallbacks(progressRunnable)
+                releaseLocks()
                 updateSessionPlaybackState(false, 0L)
-                listener?.onPlayStateChanged(false)
-                listener?.onTrackEnded()
+                emitEvent(EVENT_PLAY_STATE) {
+                    putExtra(EXTRA_PLAYING, false)
+                }
+                handleNativeTrackEnded()
             }
             setOnErrorListener { _, _, _ ->
                 this@MediaPlaybackService.isPrepared = false
                 this@MediaPlaybackService.isPlaying = false
                 handler.removeCallbacks(progressRunnable)
                 releaseLocks()
-                listener?.onPlayStateChanged(false)
-                listener?.onPlaybackError()
+                handleNativePlaybackFailure(activeVideoId)
                 true
             }
         }
         player = mp
         try {
-            mp.setDataSource(url)
+            if (!userAgent.isNullOrBlank()) {
+                mp.setDataSource(applicationContext, Uri.parse(url), mapOf("User-Agent" to userAgent))
+            } else {
+                mp.setDataSource(url)
+            }
             mp.prepareAsync()
         } catch (_: Throwable) {
-            listener?.onPlaybackError()
+            handleNativePlaybackFailure(activeVideoId)
         }
     }
 
@@ -569,11 +910,13 @@ class MediaPlaybackService : Service() {
             releaseLocks()
             updateSessionPlaybackState(false, externalPositionMs)
             refreshNotification(false, forceForeground = true)
-            listener?.onExternalPlayPauseRequested(false)
+            emitEvent(EVENT_EXT_PLAY_PAUSE) {
+                putExtra(EXTRA_PLAYING, false)
+            }
             return
         }
-        val p = player ?: return
-        if (isPrepared && isPlaying) {
+        val p = player
+        if (p != null && isPrepared && isPlaying) {
             try {
                 p.pause()
             } catch (_: Throwable) {
@@ -582,10 +925,12 @@ class MediaPlaybackService : Service() {
         isPlaying = false
         handler.removeCallbacks(progressRunnable)
         releaseLocks()
-        val pos = if (isPrepared) p.currentPosition.toLong() else 0L
+        val pos = if (p != null && isPrepared) p.currentPosition.toLong() else 0L
         updateSessionPlaybackState(false, pos)
         refreshNotification(false, forceForeground = true)
-        listener?.onPlayStateChanged(false)
+        emitEvent(EVENT_PLAY_STATE) {
+            putExtra(EXTRA_PLAYING, false)
+        }
     }
 
     private fun resumePlayback() {
@@ -594,11 +939,28 @@ class MediaPlaybackService : Service() {
             isPlaying = true
             updateSessionPlaybackState(true, externalPositionMs)
             refreshNotification(true, forceForeground = true)
-            listener?.onExternalPlayPauseRequested(true)
+            emitEvent(EVENT_EXT_PLAY_PAUSE) {
+                putExtra(EXTRA_PLAYING, true)
+            }
             return
         }
-        val p = player ?: return
-        if (!isPrepared) return
+        val p = player
+        if (p == null || !isPrepared) {
+            if (currentVideoId.isNotBlank()) {
+                startNativeTrack(
+                    currentVideoId,
+                    currentQuality,
+                    currentServerUrl,
+                    currentTitle,
+                    currentArtist,
+                    currentAlbum,
+                    currentArtworkUrl,
+                    null,
+                    nativeDurationMs.coerceAtLeast(0L) / 1000.0
+                )
+            }
+            return
+        }
         requestFocus()
         acquireLocks()
         try {
@@ -606,8 +968,12 @@ class MediaPlaybackService : Service() {
             isPlaying = true
             updateSessionPlaybackState(true, p.currentPosition.toLong())
             refreshNotification(true, forceForeground = true)
-            listener?.onPlayStateChanged(true)
-            handler.post(progressRunnable)
+            emitEvent(EVENT_PLAY_STATE) {
+                putExtra(EXTRA_PLAYING, true)
+            }
+            if (uiVisible) {
+                handler.post(progressRunnable)
+            }
         } catch (_: Throwable) {
         }
     }
@@ -616,7 +982,9 @@ class MediaPlaybackService : Service() {
         if (externalMode) {
             externalPositionMs = (seconds.coerceAtLeast(0.0) * 1000.0).toLong()
             updateSessionPlaybackState(isPlaying, externalPositionMs)
-            listener?.onExternalSeekRequested(seconds.coerceAtLeast(0.0))
+            emitEvent(EVENT_EXT_SEEK) {
+                putExtra(EXTRA_SEEK_SEC, seconds.coerceAtLeast(0.0))
+            }
             return
         }
         val p = player ?: return
@@ -625,14 +993,18 @@ class MediaPlaybackService : Service() {
         try {
             p.seekTo(targetMs)
             updateSessionPlaybackState(isPlaying, targetMs.toLong())
-            val durSec = if (p.duration > 0) p.duration / 1000.0 else 0.0
-            listener?.onTimeUpdate(targetMs / 1000.0, durSec)
+            val durSec = if (p.duration > 0) p.duration / 1000.0 else (nativeDurationMs.coerceAtLeast(0L) / 1000.0)
+            emitEvent(EVENT_TIME) {
+                putExtra(EXTRA_POSITION_SEC, targetMs / 1000.0)
+                putExtra(EXTRA_DURATION_SEC, durSec)
+            }
         } catch (_: Throwable) {
         }
     }
 
     private fun stopPlayback() {
         val wasExternal = externalMode
+        nativeRequestSeq++
         externalMode = false
         isPrepared = false
         isPlaying = false
@@ -653,10 +1025,9 @@ class MediaPlaybackService : Service() {
             stopForeground(true)
         }
         isForeground = false
-        isServiceForeground = false
         stopSelf()
         if (wasExternal) {
-            listener?.onExternalStopRequested()
+            emitEvent(EVENT_EXT_STOP)
         }
     }
 
@@ -703,7 +1074,6 @@ class MediaPlaybackService : Service() {
                 startForeground(NOTIF_ID, notif)
             }
             isForeground = true
-            isServiceForeground = true
         } else {
             notificationManager?.notify(NOTIF_ID, notif)
         }
@@ -806,8 +1176,10 @@ class MediaPlaybackService : Service() {
         super.onDestroy()
         handler.removeCallbacks(progressRunnable)
         artworkExecutor.shutdownNow()
+        streamExecutor.shutdownNow()
         currentArtworkBitmap = null
         artworkCache.clear()
+        NativeStreamResolver.clearCache()
         try {
             unregisterReceiver(noisyReceiver)
         } catch (_: Throwable) {
@@ -818,7 +1190,6 @@ class MediaPlaybackService : Service() {
         }
         player = null
         isForeground = false
-        isServiceForeground = false
         releaseLocks()
         abandonFocus()
         mediaSession?.release()

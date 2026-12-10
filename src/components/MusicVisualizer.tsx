@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react';
+import { isLowMemoryDevice } from '../lib/api';
 import type { CoverPalette, RgbTriple } from '../lib/coverColor';
 import type { FrequencyReadResult } from './AudioEngine';
 
@@ -234,7 +235,7 @@ export function MusicVisualizer({
     };
 
     const resize = () => {
-      const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+      const dpr = isLowMemoryDevice() ? 1 : Math.min(window.devicePixelRatio || 1, 1.5);
       width = window.innerWidth;
       height = window.innerHeight;
       canvas.width = Math.max(1, Math.floor(width * dpr));

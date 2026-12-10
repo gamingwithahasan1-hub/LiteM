@@ -971,7 +971,7 @@ async function createServer() {
       }
 
       const yt = await getPlayerClient();
-      const clients = ['ANDROID', 'IOS', 'WEB'] as const;
+      const clients = ['ANDROID_VR', 'IOS', 'ANDROID', 'TV_EMBEDDED', 'WEB'] as const;
       for (const client of clients) {
         try {
           const info = await yt.getBasicInfo(videoId, { client });
